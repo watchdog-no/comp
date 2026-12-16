@@ -21,6 +21,8 @@ import {
   type MemberActor,
 } from './utils/role-authorization';
 import { authorizeMemberCreation } from './utils/member-creation-authorization';
+import { revokeMemberSessions } from './utils/revoke-member-sessions';
+import { authorizeMemberNameChange } from './utils/member-name-change';
 import type { AuthContext } from '../auth/types';
 import {
   notifyLoginEmailChanged,
@@ -34,6 +36,7 @@ import {
   notifyOwnerOfUnassignedItems,
 } from './utils/member-deactivation';
 import { checkAutoCompletePhases } from '../frameworks/frameworks-timeline.helper';
+import { cancelRemovedMemberInvitations } from './utils/cancel-removed-member-invitations';
 import { TimelinesService } from '../timelines/timelines.service';
 
 @Injectable()
@@ -196,6 +199,10 @@ export class PeopleService {
         createData.userId,
         organizationId,
       );
+      await MemberValidator.validateUserNotInOtherOrganization(
+        createData.userId,
+        organizationId,
+      );
 
       const member = await MemberQueries.createMember(
         organizationId,
@@ -263,6 +270,10 @@ export class PeopleService {
         try {
           await MemberValidator.validateUser(memberData.userId);
           await MemberValidator.validateUserNotMember(
+            memberData.userId,
+            organizationId,
+          );
+          await MemberValidator.validateUserNotInOtherOrganization(
             memberData.userId,
             organizationId,
           );
@@ -370,6 +381,19 @@ export class PeopleService {
         });
       }
 
+      const becomingInactive =
+        updateData.isActive === false &&
+        existingMember.isActive === true &&
+        existingMember.deactivated !== true;
+      const reassigningUser =
+        !!updateData.userId && updateData.userId !== existingMember.userId;
+      if (becomingInactive && reassigningUser) {
+        // The invitations canceled below are the CURRENT user's.
+        throw new BadRequestException(
+          'Cannot change userId and deactivate the member in the same request',
+        );
+      }
+
       // If userId is being updated, validate the new user
       if (updateData.userId && updateData.userId !== existingMember.userId) {
         await MemberValidator.validateUser(updateData.userId);
@@ -378,6 +402,19 @@ export class PeopleService {
           organizationId,
           memberId,
         );
+        await MemberValidator.validateUserNotInOtherOrganization(
+          updateData.userId,
+          organizationId,
+        );
+      }
+
+      // User.name is global: refuse for accounts used outside this org.
+      if (updateData.name !== undefined) {
+        await authorizeMemberNameChange({
+          organizationId,
+          targetMember: existingMember,
+          actor: caller,
+        });
       }
 
       // Changing the email here changes the LOGIN email (User.email, global),
@@ -418,11 +455,32 @@ export class PeopleService {
         }
       }
 
+      // A pending invitation to or from an Inactive member would reactivate
+      // them. Cancel before the flag write (a failure leaves them Active, so a
+      // retry resends isActive:false) and again after it.
+      const cancelDeactivatedInvitations = async () => {
+        if (!becomingInactive) return;
+        const user = await db.user.findUnique({
+          where: { id: existingMember.userId },
+          select: { email: true },
+        });
+        const emails = [user?.email ?? '', emailChange?.newEmail ?? ''];
+        for (const email of emails.filter(Boolean)) {
+          await cancelRemovedMemberInvitations({
+            organizationId,
+            userId: existingMember.userId,
+            email,
+          });
+        }
+      };
+      await cancelDeactivatedInvitations();
+
       const updatedMember = await MemberQueries.updateMember(
         memberId,
         organizationId,
         updateData,
       );
+      await cancelDeactivatedInvitations();
 
       if (emailChange) {
         // Fire-and-forget: notification latency/failure must not block the
@@ -499,6 +557,15 @@ export class PeopleService {
       throw new ForbiddenException('Cannot remove a platform admin');
     }
 
+    // Before any write: if this fails the member is untouched and a retry
+    // redoes the whole removal.
+    const removedIdentity = {
+      organizationId,
+      userId: member.userId,
+      email: member.user.email,
+    };
+    await cancelRemovedMemberInvitations(removedIdentity);
+
     const skipOffboarding = options?.skipOffboarding === true;
 
     const unassignedItems = skipOffboarding
@@ -522,11 +589,16 @@ export class PeopleService {
     // Direct DB session deletion is correct here — the API server IS the auth server,
     // and better-auth's own revokeUserSessions internally calls the same deleteSessions operation.
     // The admin endpoint wrapper requires an authenticated admin session context we don't have.
-    await db.session.deleteMany({ where: { userId: member.userId } });
+    await revokeMemberSessions({ userId: member.userId, organizationId });
+    // Again after the flag write, for one created in between.
+    await cancelRemovedMemberInvitations(removedIdentity);
 
     if (member.fleetDmLabelId) {
       try {
-        await this.fleetService.removeHostsByLabel(member.fleetDmLabelId);
+        await this.fleetService.removeHostsByLabel({
+          fleetDmLabelId: member.fleetDmLabelId,
+          ownerId: member.id,
+        });
       } catch (fleetError) {
         this.logger.error('Failed to remove Fleet hosts:', fleetError);
       }
@@ -636,9 +708,10 @@ export class PeopleService {
       // Remove hosts from FleetDM before unlinking the device
       if (existingMember.fleetDmLabelId) {
         try {
-          const removalResult = await this.fleetService.removeHostsByLabel(
-            existingMember.fleetDmLabelId,
-          );
+          const removalResult = await this.fleetService.removeHostsByLabel({
+            fleetDmLabelId: existingMember.fleetDmLabelId,
+            ownerId: memberId,
+          });
           this.logger.log(
             `Removed ${removalResult.deletedCount} host(s) from FleetDM for label ${existingMember.fleetDmLabelId}`,
           );
@@ -726,9 +799,10 @@ export class PeopleService {
         );
       }
 
-      const labelHosts = await this.fleetService.getHostsByLabel(
-        member.fleetDmLabelId,
-      );
+      const labelHosts = await this.fleetService.getHostsByLabel({
+        labelId: member.fleetDmLabelId,
+        ownerId: memberId,
+      });
       const hostIds = (labelHosts?.hosts ?? []).map(
         (host: { id: number }) => host.id,
       );
@@ -804,7 +878,7 @@ export class PeopleService {
 
     const [hosts, policyResults] = await Promise.all([
       this.fleetService
-        .getHostsByLabel(member.fleetDmLabelId)
+        .getHostsByLabel({ labelId: member.fleetDmLabelId, ownerId: member.id })
         .then((r) => r?.hosts ?? []),
       db.fleetPolicyResult.findMany({
         where: { userId: member.userId, organizationId },

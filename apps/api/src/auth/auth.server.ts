@@ -15,12 +15,15 @@ import {
   bearer,
   emailOTP,
   magicLink,
-  mcp,
   multiSession,
   organization,
 } from 'better-auth/plugins';
 import { ac, allRoles } from '@trycompai/auth';
-import { APIError, createAuthMiddleware } from 'better-auth/api';
+import {
+  APIError,
+  createAuthMiddleware,
+  getSessionFromCtx,
+} from 'better-auth/api';
 import { Redis } from '@upstash/redis';
 import {
   assertAuthRequestAllowed,
@@ -28,7 +31,15 @@ import {
 } from './auth-request-policy';
 import { TRUSTED_LINKING_PROVIDERS } from './account-linking-policy';
 import { mcpOAuthBeforeHook } from './mcp-oauth-hooks';
+import { revokeMcpOAuthAfterBan } from './mcp-oauth-ban-revocation';
+import { buildMcpOAuthPlugins } from './mcp-oauth-plugin';
 import { assertMembershipRouteAllowed } from './membership-route-policy';
+import { enforceOrganizationLogoPolicy } from './organization-logo-route-policy';
+import {
+  assertMemberReadForRosterRoute,
+  redactRosterFromFullOrganization,
+} from './organization-roster-guard';
+import { adoptLegacyMagicLink } from './magic-link-compat';
 import { mapMicrosoftProfileToUser } from './microsoft-email';
 import {
   hardenGithubProviderOptions,
@@ -248,33 +259,11 @@ const cookieDomain = getCookieDomain();
 // API (better-auth as the authorization server) so users authenticate with
 // "Sign in with Google" instead of pasting an API key.
 //
-// Gram's OAuth Proxy registers as a single static client and handles Dynamic
-// Client Registration toward MCP clients on our behalf — so we keep public DCR
-// off for now and register Gram as a trusted client. Configured via env so the
-// secret isn't committed and the plugin is inert in envs where hosted MCP isn't
-// set up yet.
-const gramMcpClient =
-  process.env.GRAM_OAUTH_CLIENT_ID &&
-  process.env.GRAM_OAUTH_CLIENT_SECRET &&
-  process.env.GRAM_OAUTH_REDIRECT_URI
-    ? {
-        clientId: process.env.GRAM_OAUTH_CLIENT_ID,
-        clientSecret: process.env.GRAM_OAUTH_CLIENT_SECRET,
-        name: 'Comp AI MCP (Gram)',
-        type: 'web' as const,
-        disabled: false,
-        redirectUrls: [process.env.GRAM_OAUTH_REDIRECT_URI],
-        metadata: null,
-      }
-    : null;
-
-// Where better-auth sends the user to authenticate during the OAuth flow.
-// Must point at the app's sign-in page. Override per environment via env.
-const mcpLoginPage =
-  process.env.MCP_OAUTH_LOGIN_PAGE ||
-  `${process.env.NEXT_PUBLIC_APP_URL ?? 'https://app.trycomp.ai'}/auth`;
-
-const mcpConsentPage = `${process.env.NEXT_PUBLIC_APP_URL ?? 'https://app.trycomp.ai'}/oauth/consent`;
+// 1.7 moved the provider out of better-auth core into @better-auth/mcp and
+// dropped `trustedClients`: a client is a row in `oauth_client`, which the
+// migration copies from the 1.6 `oauth_application` table. Dynamic client
+// registration stays off. The option set (resource, lifetimes, token and secret
+// storage, table mapping) is in ./mcp-oauth-provider-options.ts.
 
 // =============================================================================
 // Security Validation
@@ -402,6 +391,8 @@ export const auth = betterAuth({
                 members: {
                   some: {
                     userId: session.userId,
+                    deactivated: false,
+                    isActive: true,
                   },
                 },
               },
@@ -450,12 +441,30 @@ export const auth = betterAuth({
   hooks: {
     before: createAuthMiddleware(async (ctx) => {
       assertMembershipRouteAllowed(ctx.path);
+      await enforceOrganizationLogoPolicy({
+        path: ctx.path,
+        body: ctx.body,
+        getActiveOrganizationId: async () => {
+          const active = (await getSessionFromCtx(ctx))?.session
+            .activeOrganizationId;
+          return typeof active === 'string' ? active : null;
+        },
+      });
       assertAuthRequestAllowed({ path: ctx.path, body: ctx.body });
       await assertEmailChangeLinkOwner(ctx);
+      await adoptLegacyMagicLink(ctx);
+      // better-auth shows the roster and invitations to every member,
+      // including portal-only roles without member:read.
+      await assertMemberReadForRosterRoute(ctx);
       return mcpOAuthBeforeHook(ctx);
     }),
     after: createAuthMiddleware(async (ctx) => {
+      const redactedOrganization = await redactRosterFromFullOrganization(ctx);
+      if (redactedOrganization) return ctx.json(redactedOrganization);
+
       if (!ctx.path.startsWith('/admin/')) return;
+
+      await revokeMcpOAuthAfterBan(ctx);
 
       const session = ctx.context?.session;
       const userId = session?.user?.id;
@@ -619,22 +628,12 @@ export const auth = betterAuth({
     admin({
       defaultRole: 'user',
     }),
-    // OAuth 2.0 / OIDC provider for hosted MCP (Gram). Wraps oidcProvider and
-    // exposes /api/auth/mcp/* (authorize, token, register) + the two
-    // /api/auth/.well-known/* discovery docs, plus the auth.api.getMcpSession()
-    // helper used by HybridAuthGuard. (Gram points its OAuth proxy at /mcp/*.)
-    mcp({
-      loginPage: mcpLoginPage,
-      ...(process.env.MCP_RESOURCE_URL
-        ? { resource: process.env.MCP_RESOURCE_URL }
-        : {}),
-      oidcConfig: {
-        loginPage: mcpLoginPage,
-        consentPage: mcpConsentPage,
-        allowDynamicClientRegistration: false,
-        ...(gramMcpClient ? { trustedClients: [gramMcpClient] } : {}),
-      },
-    }),
+    // OAuth 2.1 / OIDC provider for hosted MCP (Gram), from @better-auth/mcp
+    // 1.7: serves /api/auth/oauth2/* plus the discovery documents. The 1.6
+    // /api/auth/mcp/* paths are rewritten onto it in main.ts, and
+    // HybridAuthGuard resolves access tokens from the database. See
+    // ./mcp-oauth-provider-options.ts for every option and why.
+    ...buildMcpOAuthPlugins(),
   ],
   socialProviders,
   user: {

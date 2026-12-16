@@ -160,7 +160,7 @@ export class QuestionnaireController {
   }
 
   @Post('parse')
-  @RequirePermission('questionnaire', 'read')
+  @RequirePermission('questionnaire', 'create')
   @ApiOperation({ summary: 'Parse an uploaded questionnaire file' })
   @ApiConsumes('application/json')
   @ApiOkResponse({
@@ -534,7 +534,10 @@ export class QuestionnaireController {
       exportInAllExtensions: true, // Export in all formats (PDF, CSV, XLSX) as ZIP
     };
 
-    const result = await this.questionnaireService.autoAnswerAndExport(dto);
+    // Trust-access callers may only see answers drawn from external-facing sources.
+    const result = await this.questionnaireService.autoAnswerAndExport(dto, {
+      audience: 'external',
+    });
 
     res.setHeader('Content-Type', result.mimeType);
     res.setHeader(
@@ -550,8 +553,7 @@ export class QuestionnaireController {
   }
 
   @Post('answers/export')
-  @RequirePermission('questionnaire', 'read')
-  @AuditRead()
+  @RequirePermission('questionnaire', 'create')
   @ApiOperation({ summary: 'Export questionnaire answers' })
   @ApiConsumes('application/json')
   @ApiProduces(

@@ -12,23 +12,59 @@ type Stagehand = import('@browserbasehq/stagehand').Stagehand;
 const VENDOR_ORIGIN = 'https://vendor.example.com';
 const HOSTILE_URL = 'https://vendor-login.example.net/session';
 
-const makeFrame = (input: { href: string; hasPassword: boolean }) => ({
-  evaluate: jest.fn((expression: string) =>
-    Promise.resolve(
-      expression.includes('location.href') ? input.href : input.hasPassword,
-    ),
+const attachedSession = (frameId: string) => ({
+  send: jest.fn(() =>
+    Promise.resolve({ frameTree: { frame: { id: frameId } } }),
   ),
 });
 
+const makeFrame = (input: { href: string; hasField: boolean }) => ({
+  frameId: 'frame_widget',
+  session: attachedSession('frame_widget'),
+  evaluate: jest.fn(() =>
+    Promise.resolve({
+      href: input.href,
+      origin: new URL(input.href).origin,
+      focused: false,
+      field: input.hasField,
+    }),
+  ),
+});
+
+const unreadableFrame = () => ({
+  frameId: 'frame_unreadable',
+  session: attachedSession('frame_unreadable'),
+  evaluate: jest.fn(() => Promise.reject(new Error('frame detached'))),
+});
+
+interface FakeFrame {
+  frameId: string;
+  session: { send: jest.Mock };
+  evaluate: jest.Mock;
+}
+
+const originOf = (url: string) => new URL(url).origin;
+const mainFrameTree = (url: string) =>
+  Promise.resolve({
+    frameTree: { frame: { id: 'main', url, securityOrigin: originOf(url) } },
+  });
 const makePage = ({
   url = `${VENDOR_ORIGIN}/login`,
-  frames = [] as ReturnType<typeof makeFrame>[],
+  frames = [] as FakeFrame[],
 } = {}) => {
   let currentUrl = url;
+  const fill = jest.fn().mockResolvedValue(undefined);
+  const mainFrame = {
+    frameId: 'main',
+    session: { send: jest.fn(() => mainFrameTree(currentUrl)) },
+    locator: jest.fn(() => ({ fill })),
+  };
   return {
+    fill,
     goto: jest.fn().mockResolvedValue(undefined),
     url: jest.fn(() => currentUrl),
     frames: jest.fn(() => frames),
+    mainFrame: () => mainFrame,
     setUrl: (next: string) => {
       currentUrl = next;
     },
@@ -37,8 +73,19 @@ const makePage = ({
 
 type FakePage = ReturnType<typeof makePage>;
 
+// observe() answers with a fill of the instruction's one variable.
+const observeField = (_: string, options: { variables: object }) =>
+  Promise.resolve([
+    {
+      method: 'fill',
+      arguments: [`%${Object.keys(options.variables)[0]}%`],
+      selector: 'xpath=/html/body/form[1]/input[1]',
+    },
+  ]);
+
 const makeStagehand = (page: FakePage) => ({
   act: jest.fn().mockResolvedValue(undefined),
+  observe: jest.fn(observeField),
   context: { pages: () => [page] },
 });
 
@@ -65,11 +112,9 @@ const FULL_CREDENTIALS = {
   totpCode: '424242',
 };
 
-/** The instructions that carried a secret via Stagehand's `variables`. */
-const secretInstructions = (act: jest.Mock): string[] =>
-  (act.mock.calls as [string, { variables?: unknown }?][])
-    .filter(([, options]) => options?.variables)
-    .map(([instruction]) => instruction);
+/** The secret values that reached the page. */
+const typedSecrets = (page: FakePage): string[] =>
+  (page.fill.mock.calls as [string][]).map(([value]) => value);
 
 const startLogin = (input: {
   stagehand: ReturnType<typeof makeStagehand>;
@@ -97,8 +142,8 @@ describe('performCredentialLogin origin guard', () => {
   it('refuses the password once the page has left the connection host', async () => {
     const page = makePage();
     const stagehand = makeStagehand(page);
-    stagehand.act.mockImplementation((instruction: string) => {
-      if (instruction.includes('%username%')) page.setUrl(HOSTILE_URL);
+    page.fill.mockImplementation((value: string) => {
+      if (value === FULL_CREDENTIALS.username) page.setUrl(HOSTILE_URL);
       return Promise.resolve();
     });
 
@@ -106,10 +151,8 @@ describe('performCredentialLogin origin guard', () => {
     await jest.runAllTimersAsync();
     await assertion;
 
-    // The secret is never handed to Stagehand — not merely "the field stayed empty".
-    const entered = secretInstructions(stagehand.act);
-    expect(entered.some((i) => i.includes('%password%'))).toBe(false);
-    expect(entered.some((i) => i.includes('%code%'))).toBe(false);
+    // The secret is never handed to the page — not merely "the field stayed empty".
+    expect(typedSecrets(page)).toEqual([FULL_CREDENTIALS.username]);
   });
 
   it('refuses every field when the page is already off the connection host', async () => {
@@ -120,7 +163,7 @@ describe('performCredentialLogin origin guard', () => {
     await jest.runAllTimersAsync();
     await assertion;
 
-    expect(secretInstructions(stagehand.act)).toEqual([]);
+    expect(typedSecrets(page)).toEqual([]);
   });
 
   it.each([
@@ -142,13 +185,11 @@ describe('performCredentialLogin origin guard', () => {
       await jest.runAllTimersAsync();
       await promise;
 
-      expect(secretInstructions(stagehand.act)).toEqual(
-        expect.arrayContaining([
-          expect.stringContaining('%username%'),
-          expect.stringContaining('%password%'),
-          expect.stringContaining('%code%'),
-        ]),
-      );
+      expect(typedSecrets(page)).toEqual([
+        FULL_CREDENTIALS.username,
+        FULL_CREDENTIALS.password,
+        FULL_CREDENTIALS.totpCode,
+      ]);
     },
   );
 
@@ -165,29 +206,49 @@ describe('performCredentialLogin origin guard', () => {
     await jest.runAllTimersAsync();
     await assertion;
 
-    expect(secretInstructions(stagehand.act)).toEqual([]);
+    expect(typedSecrets(page)).toEqual([]);
   });
 
   it('refuses when a cross-origin frame holds the credential field', async () => {
     const frame = makeFrame({
       href: 'https://vendor.example.net/widget',
-      hasPassword: true,
+      hasField: true,
     });
-    const stagehand = makeStagehand(makePage({ frames: [frame] }));
+    const page = makePage({ frames: [frame] });
+    const stagehand = makeStagehand(page);
 
     const { assertion } = startLogin({ stagehand });
     await jest.runAllTimersAsync();
     await assertion;
 
-    expect(secretInstructions(stagehand.act)).toEqual([]);
+    expect(typedSecrets(page)).toEqual([]);
+  });
+
+  it.each([
+    [
+      'a text field on another host',
+      () =>
+        makeFrame({ href: 'https://widget.example.net/form', hasField: true }),
+    ],
+    ['a frame it cannot read', unreadableFrame],
+  ])('types no secret when the page embeds %s', async (_label, frame) => {
+    const page = makePage({ frames: [frame()] });
+    const stagehand = makeStagehand(page);
+
+    const { assertion } = startLogin({ stagehand });
+    await jest.runAllTimersAsync();
+    await assertion;
+
+    expect(typedSecrets(page)).toEqual([]);
   });
 
   it('fills when the cross-origin frame has no credential field', async () => {
     const frame = makeFrame({
       href: 'https://www.google.com/recaptcha/embed',
-      hasPassword: false,
+      hasField: false,
     });
-    const stagehand = makeStagehand(makePage({ frames: [frame] }));
+    const page = makePage({ frames: [frame] });
+    const stagehand = makeStagehand(page);
 
     const promise = performCredentialLogin({
       stagehand: stagehand as unknown as Stagehand,
@@ -198,9 +259,7 @@ describe('performCredentialLogin origin guard', () => {
     await jest.runAllTimersAsync();
     await promise;
 
-    expect(secretInstructions(stagehand.act)).toContainEqual(
-      expect.stringContaining('%password%'),
-    );
+    expect(typedSecrets(page)).toContain(FULL_CREDENTIALS.password);
   });
 });
 
@@ -211,8 +270,8 @@ describe('reloginWithStoredCredentials origin guard', () => {
   it('fails closed into a reconnect when the page leaves the connection host', async () => {
     const page = makePage();
     const stagehand = makeStagehand(page);
-    stagehand.act.mockImplementation((instruction: string) => {
-      if (instruction.includes('%username%')) page.setUrl(HOSTILE_URL);
+    page.fill.mockImplementation((value: string) => {
+      if (value === FULL_CREDENTIALS.username) page.setUrl(HOSTILE_URL);
       return Promise.resolve();
     });
     const verifyLoggedIn = jest.fn().mockResolvedValue(true);

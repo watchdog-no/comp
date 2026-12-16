@@ -7,6 +7,12 @@ import {
 import { db } from '@db';
 import { randomBytes } from 'crypto';
 import { extractComplianceBadges } from './cert-badge-mapper';
+import { pickApprovedAssessmentRow } from '../vendors/vendor-assessment-source';
+import { isUrlTiedToVendor } from '../trigger/vendor/vendor-risk-assessment/research-input';
+import {
+  extractVendorDomain,
+  TRUSTED_PORTAL_DOMAINS,
+} from '../trigger/vendor/vendor-risk-assessment/url-validation';
 import {
   ApproveAccessRequestDto,
   CreateAccessRequestDto,
@@ -17,6 +23,8 @@ import {
 import { TrustEmailService } from './email.service';
 import { enqueueTrustAccessSubmission } from './trust-access-submission';
 import { buildTrustPortalBaseUrl } from './trust-access-url';
+import { GRANT_READ_SELECT } from './trust-access-grant-select';
+import { isNativeFrameworkShown } from './trust-framework-visibility';
 import { NdaPdfService } from './nda-pdf.service';
 import { AttachmentsService } from '../attachments/attachments.service';
 import { PolicyPdfRendererService } from './policy-pdf-renderer.service';
@@ -26,6 +34,7 @@ import { GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { APP_AWS_ORG_ASSETS_BUCKET, s3Client, getSignedUrl } from '../app/s3';
 import { Prisma, TrustFramework } from '@db';
 import archiver from 'archiver';
+import { publishedPolicyPdfSource } from './published-policy-pdf';
 import { PassThrough, Readable } from 'stream';
 import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
 
@@ -227,7 +236,7 @@ export class TrustAccessService {
             user: { select: { name: true, email: true } },
           },
         },
-        grant: true,
+        grant: { select: GRANT_READ_SELECT },
       },
     });
 
@@ -595,7 +604,8 @@ export class TrustAccessService {
           organizationId,
         },
       },
-      include: {
+      select: {
+        ...GRANT_READ_SELECT,
         accessRequest: {
           select: {
             name: true,
@@ -861,7 +871,8 @@ export class TrustAccessService {
   async signNda(
     token: string,
     signerName: string,
-    signerEmail: string,
+    // The NDA binds to the approved request's email; a body email is ignored.
+    _requestedSignerEmail: string,
     ipAddress: string | undefined,
     userAgent: string | undefined,
   ) {
@@ -928,10 +939,12 @@ export class TrustAccessService {
       throw new BadRequestException('NDA has already been signed');
     }
 
+    const approvedEmail = nda.accessRequest.email;
+
     const pdfBuffer = await this.ndaPdfService.generateNdaPdf({
       organizationName: nda.accessRequest.organization.name,
       signerName,
-      signerEmail,
+      signerEmail: approvedEmail,
       agreementId: nda.id,
     });
 
@@ -954,7 +967,7 @@ export class TrustAccessService {
       const grant = await tx.trustAccessGrant.create({
         data: {
           accessRequestId: nda.accessRequestId,
-          subjectEmail: signerEmail,
+          subjectEmail: approvedEmail,
           expiresAt,
           accessToken,
           accessTokenExpiresAt,
@@ -966,7 +979,7 @@ export class TrustAccessService {
         data: {
           status: 'signed',
           signerName,
-          signerEmail,
+          signerEmail: approvedEmail,
           signedAt: new Date(),
           pdfSignedKey: pdfKey,
           grantId: grant.id,
@@ -985,7 +998,7 @@ export class TrustAccessService {
     });
 
     await this.emailService.sendAccessGrantedEmail({
-      toEmail: signerEmail,
+      toEmail: approvedEmail,
       toName: signerName,
       organizationName: nda.accessRequest.organization.name,
       expiresAt: result.grant.expiresAt,
@@ -1241,7 +1254,7 @@ export class TrustAccessService {
     return {
       friendlyUrl,
       faviconUrl,
-      securityQuestionnaireEnabled: trust?.securityQuestionnaireEnabled ?? true,
+      securityQuestionnaireEnabled: trust?.securityQuestionnaireEnabled ?? false,
     };
   }
 
@@ -1274,8 +1287,7 @@ export class TrustAccessService {
    * Whether the AI-assisted Security Questionnaire is enabled for an
    * organization, keyed by organizationId (used by token-authenticated
    * questionnaire endpoints, which already have the organizationId resolved
-   * from the access token). Defaults to enabled when the Trust row does not
-   * exist yet, matching getPublicSecurityQuestionnaireEnabled's semantics.
+   * from the access token). Off unless the organization turned it on.
    */
   async isSecurityQuestionnaireEnabledForOrganization(
     organizationId: string,
@@ -1285,7 +1297,7 @@ export class TrustAccessService {
       select: { securityQuestionnaireEnabled: true },
     });
 
-    return trust?.securityQuestionnaireEnabled ?? true;
+    return trust?.securityQuestionnaireEnabled ?? false;
   }
 
   private async validateAccessToken(token: string) {
@@ -1410,9 +1422,28 @@ export class TrustAccessService {
       throw new BadRequestException('Access token has expired');
     }
 
+    const organizationId = grant.accessRequest.organizationId;
+    const [trust, enabledCustomFrameworks] = await Promise.all([
+      db.trust.findUnique({ where: { organizationId } }),
+      db.trustCustomFramework.findMany({
+        where: { organizationId, enabled: true },
+        select: { customFrameworkId: true },
+      }),
+    ]);
+    const shownCustomFrameworkIds = enabledCustomFrameworks.map(
+      (selection) => selection.customFrameworkId,
+    );
+    const shownNativeFrameworks = Object.values(TrustFramework).filter(
+      (framework) => isNativeFrameworkShown({ trust, framework }),
+    );
+
     const complianceResources = await db.trustResource.findMany({
       where: {
-        organizationId: grant.accessRequest.organizationId,
+        organizationId,
+        OR: [
+          { framework: { in: shownNativeFrameworks } },
+          { customFrameworkId: { in: shownCustomFrameworkIds } },
+        ],
       },
       select: {
         framework: true,
@@ -1427,7 +1458,6 @@ export class TrustAccessService {
       },
     });
 
-    // Return all resources - the download endpoint will auto-enable frameworks as needed.
     // Custom-framework certificates carry customFrameworkId + the framework name so the
     // gated access page can label and download them (native ones keep `framework`).
     return complianceResources.map((resource) => ({
@@ -1762,55 +1792,17 @@ export class TrustAccessService {
       },
     });
 
-    if (!record) {
-      throw new NotFoundException(
-        `No certificate uploaded for framework ${framework}`,
-      );
-    }
-
-    // Check if framework is enabled in Trust record and auto-enable if not (for backward compatibility)
     const trustRecord = await db.trust.findUnique({
       where: { organizationId: grant.accessRequest.organizationId },
     });
 
-    const frameworkFieldMap: Record<
-      TrustFramework,
-      | 'iso27001'
-      | 'iso42001'
-      | 'gdpr'
-      | 'hipaa'
-      | 'soc3'
-      | 'soc2type1'
-      | 'soc2type2'
-      | 'pci_dss'
-      | 'nen7510'
-      | 'iso9001'
-      | 'pipeda'
-      | 'ccpa'
-    > = {
-      [TrustFramework.iso_27001]: 'iso27001',
-      [TrustFramework.iso_42001]: 'iso42001',
-      [TrustFramework.gdpr]: 'gdpr',
-      [TrustFramework.hipaa]: 'hipaa',
-      [TrustFramework.soc2_type1]: 'soc2type1',
-      [TrustFramework.soc2_type2]: 'soc2type2',
-      [TrustFramework.soc3]: 'soc3',
-      [TrustFramework.pci_dss]: 'pci_dss',
-      [TrustFramework.nen_7510]: 'nen7510',
-      [TrustFramework.iso_9001]: 'iso9001',
-      [TrustFramework.pipeda]: 'pipeda',
-      [TrustFramework.ccpa]: 'ccpa',
-    };
-
-    const enabledField = frameworkFieldMap[framework];
-    if (trustRecord && !trustRecord[enabledField]) {
-      // Auto-enable the framework for backward compatibility with old organizations
-      await db.trust.update({
-        where: { organizationId: grant.accessRequest.organizationId },
-        data: {
-          [enabledField]: true,
-        },
-      });
+    if (
+      !record ||
+      !isNativeFrameworkShown({ trust: trustRecord, framework })
+    ) {
+      throw new NotFoundException(
+        `No certificate uploaded for framework ${framework}`,
+      );
     }
 
     // Download → watermark → re-upload → signed URL (shared pipeline).
@@ -1829,8 +1821,8 @@ export class TrustAccessService {
   /**
    * Gated download of a custom-framework certificate (token + NDA required).
    * Mirrors getComplianceResourceUrlByAccessToken but keyed by customFrameworkId.
-   * No framework auto-enable: custom display visibility is governed separately by
-   * TrustCustomFramework.enabled.
+   * Only served while the framework is shown on the portal
+   * (TrustCustomFramework.enabled).
    */
   async getCustomComplianceResourceUrlByAccessToken(
     token: string,
@@ -1844,16 +1836,26 @@ export class TrustAccessService {
       );
     }
 
-    const record = await db.trustResource.findUnique({
-      where: {
-        organizationId_customFrameworkId: {
+    const [record, selection] = await Promise.all([
+      db.trustResource.findUnique({
+        where: {
+          organizationId_customFrameworkId: {
+            organizationId: grant.accessRequest.organizationId,
+            customFrameworkId,
+          },
+        },
+      }),
+      db.trustCustomFramework.findFirst({
+        where: {
           organizationId: grant.accessRequest.organizationId,
           customFrameworkId,
+          enabled: true,
         },
-      },
-    });
+        select: { id: true },
+      }),
+    ]);
 
-    if (!record) {
+    if (!record || !selection) {
       throw new NotFoundException(
         'No certificate uploaded for this custom framework',
       );
@@ -1934,12 +1936,8 @@ export class TrustAccessService {
       isUploaded: boolean;
     };
 
-    // Helper to get effective content and pdfUrl (version first, fallback to policy)
-    const getEffectiveData = (policy: (typeof policies)[0]) => {
-      const content = policy.currentVersion?.content ?? policy.content;
-      const pdfUrl = policy.currentVersion?.pdfUrl ?? policy.pdfUrl;
-      return { content, pdfUrl };
-    };
+    const getEffectiveData = (policy: (typeof policies)[0]) =>
+      publishedPolicyPdfSource(policy);
 
     const preparePolicy = async (
       policy: (typeof policies)[0],
@@ -2199,8 +2197,8 @@ export class TrustAccessService {
       throw new NotFoundException('Policy not found');
     }
 
-    const effectiveContent = policy.currentVersion?.content ?? policy.content;
-    const effectivePdfUrl = policy.currentVersion?.pdfUrl ?? policy.pdfUrl;
+    const { content: effectiveContent, pdfUrl: effectivePdfUrl } =
+      publishedPolicyPdfSource(policy);
     const hasUploadedPdf = effectivePdfUrl && effectivePdfUrl.trim() !== '';
 
     let policyPdfBuffer: Buffer;
@@ -2322,9 +2320,8 @@ export class TrustAccessService {
 
     // Process policies sequentially
     for (const policy of policies) {
-      // Use currentVersion content/pdfUrl with fallback to policy level
-      const effectiveContent = policy.currentVersion?.content ?? policy.content;
-      const effectivePdfUrl = policy.currentVersion?.pdfUrl ?? policy.pdfUrl;
+      const { content: effectiveContent, pdfUrl: effectivePdfUrl } =
+        publishedPolicyPdfSource(policy);
       const hasUploadedPdf = effectivePdfUrl && effectivePdfUrl.trim() !== '';
       let policyPdfBuffer: Buffer;
 
@@ -2443,7 +2440,7 @@ export class TrustAccessService {
       securityQuestionnaireEnabled: true,
     });
 
-    return trust?.securityQuestionnaireEnabled ?? true;
+    return trust?.securityQuestionnaireEnabled ?? false;
   }
 
   async getPublicCustomLinks(friendlyUrl: string) {
@@ -2530,6 +2527,7 @@ export class TrustAccessService {
         website: true,
         logoUrl: true,
         complianceBadges: true,
+        riskAssessmentData: true,
       },
     });
 
@@ -2541,30 +2539,35 @@ export class TrustAccessService {
     // Fetch GlobalVendors data for trust portal URLs
     const globalVendors = websiteList.length
       ? await db.globalVendors.findMany({
-          where: { website: { in: websiteList } },
+          where: { website: { in: websiteList }, approved: true },
           select: {
             website: true,
+            approved: true,
+            tenantSubmitted: true,
             riskAssessmentData: true,
           },
         })
       : [];
 
-    // Create a map for quick lookup
     const globalVendorMap = new Map(
-      globalVendors.map((gv) => [gv.website, gv.riskAssessmentData]),
+      globalVendors.map((gv) => [gv.website, gv]),
     );
 
-    // Enrich vendors with trust portal URL and compliance badges from GlobalVendors
-    return vendors.map((vendor) => {
+    return vendors.map(({ riskAssessmentData: ownData, ...vendor }) => {
       // Default to original website URL
       let trustPortalUrl: string | null = vendor.website;
-      let badges = vendor.complianceBadges;
+      // Public badges come only from the org's own assessment or a reviewed
+      // shared row. Stored complianceBadges may hold values copied from
+      // unreviewed tenant research, and nothing marks a badge as org-set.
+      let badges: unknown = [];
 
-      // Enrich from GlobalVendors riskAssessmentData
       if (vendor.website) {
-        const riskData = globalVendorMap.get(vendor.website);
+        const shared = globalVendorMap.get(vendor.website);
+        const riskData =
+          ownData ?? pickApprovedAssessmentRow(shared ? [shared] : [])?.riskAssessmentData;
         if (riskData && typeof riskData === 'object' && riskData !== null) {
           const parsed = riskData as Record<string, unknown>;
+          const vendorDomain = extractVendorDomain(vendor.website);
 
           // Extract trust portal URL
           const links = parsed.links;
@@ -2574,21 +2577,19 @@ export class TrustAccessService {
               firstLink &&
               typeof firstLink === 'object' &&
               'url' in firstLink &&
-              typeof firstLink.url === 'string'
+              typeof firstLink.url === 'string' &&
+              vendorDomain &&
+              isUrlTiedToVendor({
+                url: firstLink.url,
+                vendorDomain,
+                portalDomains: TRUSTED_PORTAL_DOMAINS,
+              })
             ) {
               trustPortalUrl = firstLink.url;
             }
           }
 
-          // Prefer badges freshly derived from the vendor's verified
-          // certifications so the public Trust Centre always matches the admin
-          // Vendors tab, rather than trusting a possibly-stale stored
-          // complianceBadges value (CS-688). Fall back to the stored value only
-          // when there is nothing to derive.
-          const derivedBadges = extractComplianceBadges(parsed);
-          if (derivedBadges.length > 0) {
-            badges = derivedBadges;
-          }
+          badges = extractComplianceBadges(parsed);
         }
       }
       return {

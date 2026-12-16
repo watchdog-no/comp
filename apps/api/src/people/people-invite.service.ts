@@ -4,6 +4,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { db } from '@db';
+import { supersedePendingInvitations } from './utils/cancel-removed-member-invitations';
 import { triggerEmail } from '../email/trigger-email';
 import { InviteEmail } from '../email/templates/invite-member';
 import { InvitePortalEmail } from '@trycompai/email';
@@ -15,8 +16,15 @@ import {
   parseRolePermissions,
 } from '@trycompai/auth';
 import type { InviteItemDto } from './dto/invite-people.dto';
+import { MemberValidator } from './utils/member-validator';
+import { emailEqualsInsensitive } from '../utils/email-match';
 import { checkAutoCompletePhases } from '../frameworks/frameworks-timeline.helper';
 import { TimelinesService } from '../timelines/timelines.service';
+import {
+  assertRolesExist,
+  authorizeSelfInvite,
+  parseInviteRoles,
+} from './utils/role-authorization';
 
 export interface InviteResult {
   email: string;
@@ -73,33 +81,51 @@ export class PeopleInviteService {
 
     for (const invite of invites) {
       try {
+        const roles = parseInviteRoles(invite.roles);
         const roleError = this.validateAssignableRoles(
-          invite.roles,
+          roles,
           callerMemberActions,
         );
         if (roleError) {
           results.push({ email: invite.email, success: false, error: roleError });
           continue;
         }
+        await assertRolesExist({ organizationId, roles });
 
         const email = invite.email.toLowerCase();
-        const isStrictlyEmployee = invite.roles.every(isRestrictedRole);
+        await authorizeSelfInvite({
+          organizationId,
+          callerUserId,
+          isApiKey,
+          email,
+          roles,
+        });
+
+        const isStrictlyEmployee = roles.every(isRestrictedRole);
 
         const hasCompliance = await this.rolesHaveComplianceObligation(
-          invite.roles,
+          roles,
           organizationId,
         );
         const shouldSendPortalEmail =
           !!invite.sendPortalEmail && hasCompliance;
         const shouldSendAppEmail = await this.rolesHaveAppAccess(
-          invite.roles,
+          roles,
           organizationId,
         );
 
-        if (isStrictlyEmployee) {
+        // Someone active in another organization joins only by accepting an
+        // invitation, so they get the app invite link instead of a membership.
+        const mustAcceptToJoin =
+          await MemberValidator.emailBelongsToOtherOrganization(
+            email,
+            organizationId,
+          );
+
+        if (isStrictlyEmployee && !mustAcceptToJoin) {
           const result = await this.addEmployeeWithoutInvite(
             email,
-            invite.roles,
+            roles,
             organizationId,
             shouldSendPortalEmail,
           );
@@ -114,11 +140,11 @@ export class PeopleInviteService {
         } else {
           await this.inviteWithCheck({
             email,
-            roles: invite.roles,
+            roles,
             organizationId,
             currentUserId: await getInviterId(),
             sendPortalEmail: shouldSendPortalEmail,
-            sendAppEmail: shouldSendAppEmail,
+            sendAppEmail: shouldSendAppEmail || mustAcceptToJoin,
           });
           results.push({ email: invite.email, success: true });
         }
@@ -166,7 +192,7 @@ export class PeopleInviteService {
 
     let userId = '';
     const existingUser = await db.user.findFirst({
-      where: { email: { equals: email, mode: 'insensitive' } },
+      where: { email: emailEqualsInsensitive(email) },
     });
 
     if (!existingUser) {
@@ -301,7 +327,7 @@ export class PeopleInviteService {
     } = params;
 
     const existingUser = await db.user.findFirst({
-      where: { email: { equals: email, mode: 'insensitive' } },
+      where: { email: emailEqualsInsensitive(email) },
     });
 
     if (existingUser) {
@@ -359,6 +385,12 @@ export class PeopleInviteService {
         expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
         inviterId: currentUserId,
       },
+    });
+    await supersedePendingInvitations({
+      organizationId,
+      email,
+      keepInvitationId: invitation.id,
+      keepCreatedAt: invitation.createdAt,
     });
 
     await this.sendInviteEmails({

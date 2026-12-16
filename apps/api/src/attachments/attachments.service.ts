@@ -7,16 +7,27 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl, s3Client } from '@/app/s3';
 import { AttachmentEntityType, AttachmentType, db } from '@db';
+
+/** Binds an attachment lookup to the entity the route acts on. */
+export interface AttachmentScope {
+  entityType: AttachmentEntityType;
+  entityId?: string;
+}
 import {
   BadRequestException,
   Injectable,
   InternalServerErrorException,
+  NotFoundException,
 } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { AttachmentResponseDto } from '../tasks/dto/task-responses.dto';
 import { UploadAttachmentDto } from './upload-attachment.dto';
 import { UploadsService } from '../uploads/uploads.service';
 import { validateFileContent } from '../utils/file-type-validation';
+import {
+  assertAllowedUploadFileType,
+  getSafeSignedUrlResponseHeaders,
+} from './upload-file-policy';
 
 @Injectable()
 export class AttachmentsService {
@@ -53,68 +64,10 @@ export class AttachmentsService {
     userId?: string,
   ): Promise<AttachmentResponseDto> {
     try {
-      // Blocked file extensions for security
-      const BLOCKED_EXTENSIONS = [
-        'exe',
-        'bat',
-        'cmd',
-        'com',
-        'scr',
-        'msi', // Windows executables
-        'js',
-        'vbs',
-        'vbe',
-        'wsf',
-        'wsh',
-        'ps1', // Scripts
-        'sh',
-        'bash',
-        'zsh', // Shell scripts
-        'dll',
-        'sys',
-        'drv', // System files
-        'app',
-        'deb',
-        'rpm', // Application packages
-        'jar', // Java archives (can execute)
-        'pif',
-        'lnk',
-        'cpl', // Shortcuts and control panel
-        'hta',
-        'reg', // HTML apps and registry
-      ];
-
-      // Blocked MIME types for security
-      const BLOCKED_MIME_TYPES = [
-        'application/x-msdownload', // .exe
-        'application/x-msdos-program',
-        'application/x-executable',
-        'application/x-sh', // Shell scripts
-        'application/x-bat', // Batch files
-        'text/x-sh',
-        'text/x-python',
-        'text/x-perl',
-        'text/x-ruby',
-        'application/x-httpd-php', // PHP files
-        'application/x-javascript', // Executable JS (not JSON)
-        'application/javascript',
-        'text/javascript',
-      ];
-
-      // Validate file extension
-      const fileExt = uploadDto.fileName.split('.').pop()?.toLowerCase();
-      if (fileExt && BLOCKED_EXTENSIONS.includes(fileExt)) {
-        throw new BadRequestException(
-          `File extension '.${fileExt}' is not allowed for security reasons`,
-        );
-      }
-
-      // Validate MIME type
-      if (BLOCKED_MIME_TYPES.includes(uploadDto.fileType.toLowerCase())) {
-        throw new BadRequestException(
-          `File type '${uploadDto.fileType}' is not allowed for security reasons`,
-        );
-      }
+      assertAllowedUploadFileType({
+        fileName: uploadDto.fileName,
+        fileType: uploadDto.fileType,
+      });
 
       // Resolve the file content from either inline base64 (UI/direct callers)
       // or a presigned-upload s3Key (AI/MCP clients — avoids slow base64 through
@@ -283,6 +236,7 @@ export class AttachmentsService {
   async getAttachmentDownloadUrl(
     organizationId: string,
     attachmentId: string,
+    scope?: AttachmentScope,
   ): Promise<{ downloadUrl: string; expiresIn: number }> {
     try {
       // Get attachment record
@@ -290,11 +244,12 @@ export class AttachmentsService {
         where: {
           id: attachmentId,
           organizationId,
+          ...scope,
         },
       });
 
       if (!attachment) {
-        throw new BadRequestException('Attachment not found');
+        throw new NotFoundException('Attachment not found');
       }
 
       // Generate signed URL
@@ -306,7 +261,10 @@ export class AttachmentsService {
       };
     } catch (error) {
       console.error('Error generating download URL:', error);
-      if (error instanceof BadRequestException) {
+      if (
+        error instanceof BadRequestException ||
+        error instanceof NotFoundException
+      ) {
         throw error;
       }
       throw new InternalServerErrorException('Failed to generate download URL');
@@ -316,9 +274,13 @@ export class AttachmentsService {
   /**
    * Get attachment by ID
    */
-  async getAttachmentById(organizationId: string, attachmentId: string) {
+  async getAttachmentById(
+    organizationId: string,
+    attachmentId: string,
+    scope?: AttachmentScope,
+  ) {
     return db.attachment.findFirst({
-      where: { id: attachmentId, organizationId },
+      where: { id: attachmentId, organizationId, ...scope },
       select: { id: true, name: true, type: true },
     });
   }
@@ -329,6 +291,7 @@ export class AttachmentsService {
   async deleteAttachment(
     organizationId: string,
     attachmentId: string,
+    scope?: AttachmentScope,
   ): Promise<void> {
     try {
       // Get attachment record
@@ -336,6 +299,7 @@ export class AttachmentsService {
         where: {
           id: attachmentId,
           organizationId,
+          ...scope,
         },
       });
 
@@ -412,6 +376,7 @@ export class AttachmentsService {
     const getCommand = new GetObjectCommand({
       Bucket: this.bucketName,
       Key: s3Key,
+      ...getSafeSignedUrlResponseHeaders(s3Key),
     });
 
     return getSignedUrl(this.s3Client, getCommand, {
@@ -427,6 +392,9 @@ export class AttachmentsService {
     entityType: string,
     entityId: string,
   ): Promise<string> {
+    // Evidence-form uploads reach here with a caller-supplied name and type.
+    assertAllowedUploadFileType({ fileName, fileType: contentType });
+
     const fileId = randomBytes(16).toString('hex');
     const sanitizedFileName = this.sanitizeFileName(fileName);
     const timestamp = Date.now();
