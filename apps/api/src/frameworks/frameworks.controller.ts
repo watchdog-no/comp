@@ -21,12 +21,10 @@ import { HybridAuthGuard } from '../auth/hybrid-auth.guard';
 import { PermissionGuard } from '../auth/permission.guard';
 import { RequirePermission } from '../auth/require-permission.decorator';
 import { SkipOrgCheck } from '../auth/skip-org-check.decorator';
-import {
-  AuthContext,
-  OrganizationId,
-  OrganizationIdOptional,
-} from '../auth/auth-context.decorator';
+import { AuthContext, OrganizationId } from '../auth/auth-context.decorator';
 import type { AuthContext as AuthContextType } from '../auth/types';
+import { callerHasPermission } from '../attachments/caller-permission';
+import { canReadCustomFrameworks } from './custom-framework-access';
 import { FrameworksService } from './frameworks.service';
 import { AddFrameworksDto } from './dto/add-frameworks.dto';
 import { CreateCustomFrameworkDto } from './dto/create-custom-framework.dto';
@@ -73,19 +71,37 @@ export class FrameworksController {
     summary:
       'List available frameworks (requires session, no active org needed — used during onboarding)',
   })
-  async findAvailable(@OrganizationIdOptional() organizationId?: string) {
-    const data = await this.frameworksService.findAvailable(organizationId);
+  async findAvailable(@AuthContext() authContext: AuthContextType) {
+    const customFrameworksOrgId = (await canReadCustomFrameworks(authContext))
+      ? authContext.organizationId
+      : undefined;
+    const data = await this.frameworksService.findAvailable(
+      customFrameworksOrgId,
+    );
     return { data, count: data.length };
   }
 
   @Get('scores')
   @RequirePermission('framework', 'read')
-  @ApiOperation({ summary: 'Get overview compliance scores' })
+  @ApiOperation({
+    summary: 'Get overview compliance scores',
+    description:
+      'Get overview scores: policy, task, people and document counts with policy and task summaries. Findings are included only for callers with finding:read.',
+  })
   async getScores(
     @OrganizationId() organizationId: string,
     @AuthContext() authContext: AuthContextType,
   ) {
-    return this.frameworksService.getScores(organizationId, authContext.userId);
+    const canReadFindings = await callerHasPermission({
+      authContext,
+      resource: 'finding',
+      action: 'read',
+    });
+    return this.frameworksService.getScores(
+      organizationId,
+      authContext.userId,
+      { canReadFindings },
+    );
   }
 
   @Get('update-statuses')
@@ -227,7 +243,9 @@ export class FrameworksController {
 
   @Get(':id/update-preview')
   @RequirePermission('framework', 'read')
-  @ApiOperation({ summary: 'Preview changes from updating a framework instance' })
+  @ApiOperation({
+    summary: 'Preview changes from updating a framework instance',
+  })
   async getUpdatePreview(
     @OrganizationId() organizationId: string,
     @Param('id') id: string,
@@ -248,7 +266,8 @@ export class FrameworksController {
     @Body() body: SyncFrameworkDto,
     @AuthContext() authContext: AuthContextType,
   ) {
-    if (!authContext.memberId) throw new BadRequestException('Member ID not available');
+    if (!authContext.memberId)
+      throw new BadRequestException('Member ID not available');
     const result = await this.syncService.sync({
       organizationId,
       frameworkInstanceId: id,
@@ -267,7 +286,8 @@ export class FrameworksController {
     @Body() body: RollbackFrameworkDto,
     @AuthContext() authContext: AuthContextType,
   ) {
-    if (!authContext.memberId) throw new BadRequestException('Member ID not available');
+    if (!authContext.memberId)
+      throw new BadRequestException('Member ID not available');
     const result = await this.rollbackService.rollback({
       organizationId,
       frameworkInstanceId: id,

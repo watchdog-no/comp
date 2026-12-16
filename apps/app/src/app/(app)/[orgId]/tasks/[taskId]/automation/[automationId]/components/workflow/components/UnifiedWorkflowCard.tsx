@@ -1,5 +1,6 @@
 'use client';
 
+import { logoDevUrl } from '@/lib/logo-dev';
 import { Card, CardContent, CardHeader, CardTitle } from '@trycompai/ui/card';
 import { Loader2, Play, Zap } from 'lucide-react';
 import Image from 'next/image';
@@ -81,10 +82,10 @@ export function UnifiedWorkflowCard({
           {(integrationsUsed?.length ? integrationsUsed : [{ link: 'trycomp.ai' }]).map(
             (integration) => (
               <div
-                key={`https://img.logo.dev/${integration.link}?token=pk_AZatYxV5QDSfWpRDaBxzRQ`}
+                key={integration.link}
               >
                 <Image
-                  src={`https://img.logo.dev/${integration.link}?token=pk_AZatYxV5QDSfWpRDaBxzRQ`}
+                  src={logoDevUrl({ domain: integration.link })}
                   alt={integration.link}
                   width={20}
                   height={20}
@@ -194,21 +195,22 @@ export function UnifiedWorkflowCard({
             </div>
             <span className="text-sm text-blue-500">Building integration</span>
           </div>
-        ) : (
+        ) : onTest ? (
+          // No handler means the member may not run the automation.
           <button
             type="button"
             disabled={isTesting}
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
-              onTest?.();
+              onTest();
             }}
             className="w-full flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-primary text-primary-foreground font-medium hover:bg-primary/90 transition-colors animate-in fade-in duration-500 pointer-events-auto"
           >
             {isTesting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
             {isTesting ? 'Testing...' : 'Test Integration'}
           </button>
-        )}
+        ) : null}
       </div>
     </Card>
   );

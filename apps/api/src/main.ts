@@ -16,8 +16,11 @@ import {
 } from './openapi/public-docs-metadata';
 import { corsOriginMiddleware } from './auth/cors-origin.middleware';
 import { adminAuthRateLimiter } from './auth/admin-rate-limit.middleware';
+import { mcpCompatEndpoints } from './auth/mcp-compat-endpoints';
+import { mcpLegacyRequestCompat } from './auth/mcp-legacy-request.middleware';
 import { originCheckMiddleware } from './auth/origin-check.middleware';
 import { mkdirSync, writeFileSync, existsSync } from 'fs';
+import { trustProxyHops } from './trust-portal/trust-proxy-hops';
 
 declare module 'express-serve-static-core' {
   interface Request {
@@ -42,6 +45,11 @@ async function bootstrap(): Promise<void> {
   app = await NestFactory.create(AppModule, {
     bodyParser: false,
   });
+
+  // Without a trusted hop, `req.ip` behind a load balancer is the proxy's
+  // address, so IP rate limits would put every visitor in one bucket.
+  const expressApp: express.Express = app.getHttpAdapter().getInstance();
+  expressApp.set('trust proxy', trustProxyHops(process.env.TRUST_PROXY_HOPS));
 
   // Enable path-aware CORS with origin validation.
   // Comp extension origins are allowed only on explicitly supported routes.
@@ -71,6 +79,16 @@ async function bootstrap(): Promise<void> {
   // STEP 3b: Rate-limit better-auth admin routes (impersonation, ban, set-role, etc.)
   // These bypass NestJS controllers so the global ThrottlerGuard doesn't apply.
   app.use(adminAuthRateLimiter);
+
+  // STEP 3c: keep the better-auth 1.6 hosted-MCP surface alive on 1.7.
+  // Rewrites /api/auth/mcp/{authorize,token,register,userinfo} onto
+  // /api/auth/oauth2/*, repairs the 1.6 token-request shapes, and serves the
+  // two 1.6 MCP endpoints 1.7 dropped (get-session, the /api/auth-nested
+  // protected-resource document). Mounted before the Nest middleware that
+  // hands /api/auth/* to better-auth, so every downstream consumer sees the
+  // canonical path.
+  app.use(mcpLegacyRequestCompat);
+  app.use(mcpCompatEndpoints);
 
   // STEP 4a: Configure body parser
   // NOTE: Attachment uploads are sent as base64 in JSON, so request payloads are

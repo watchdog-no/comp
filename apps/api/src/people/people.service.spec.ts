@@ -29,6 +29,7 @@ jest.mock('@db', () => ({
       findFirst: jest.fn(),
       findMany: jest.fn(),
       update: jest.fn(),
+      count: jest.fn(),
     },
     task: {
       findMany: jest.fn(),
@@ -105,7 +106,10 @@ jest.mock('@trycompai/email', () => ({
 jest.mock('./utils/member-validator');
 jest.mock('./utils/member-queries');
 jest.mock('./utils/login-email-change');
+jest.mock('./utils/cancel-removed-member-invitations');
+jest.mock('./utils/member-name-change');
 
+import { authorizeMemberNameChange } from './utils/member-name-change';
 import { db, Prisma } from '@db';
 import {
   notifyLoginEmailChanged,
@@ -259,6 +263,68 @@ describe('PeopleService', () => {
       );
     });
 
+    describe('user active in another organization', () => {
+      const ownerContext = {
+        organizationId: 'org_123',
+        authType: 'session' as const,
+        isApiKey: false,
+        isPlatformAdmin: false,
+        userId: 'usr_caller',
+        userRoles: ['owner'],
+      };
+
+      beforeEach(() => {
+        (MemberValidator.validateOrganization as jest.Mock).mockResolvedValue(
+          undefined,
+        );
+        (MemberValidator.validateUser as jest.Mock).mockResolvedValue(
+          undefined,
+        );
+        (MemberValidator.validateUserNotMember as jest.Mock).mockResolvedValue(
+          undefined,
+        );
+        (
+          MemberValidator.validateUserNotInOtherOrganization as jest.Mock
+        ).mockRejectedValueOnce(
+          new BadRequestException('belongs to another organization'),
+        );
+        jest
+          .mocked(db.member)
+          .findFirst.mockImplementation(
+            jest.fn().mockResolvedValue({ role: 'owner' }),
+          );
+      });
+
+      it('create refuses and adds no member', async () => {
+        await expect(
+          service.create({
+            organizationId: 'org_123',
+            createData: { userId: 'usr_elsewhere', role: 'employee' },
+            authContext: ownerContext,
+          }),
+        ).rejects.toThrow(BadRequestException);
+        expect(
+          MemberValidator.validateUserNotInOtherOrganization,
+        ).toHaveBeenCalledWith('usr_elsewhere', 'org_123');
+        expect(MemberQueries.createMember).not.toHaveBeenCalled();
+      });
+
+      it('bulkCreate reports the user as failed and adds no member', async () => {
+        const result = await service.bulkCreate({
+          organizationId: 'org_123',
+          bulkCreateData: {
+            members: [{ userId: 'usr_elsewhere', role: 'employee' }],
+          },
+          authContext: ownerContext,
+        });
+
+        expect(result.errors).toEqual([
+          expect.objectContaining({ index: 0, userId: 'usr_elsewhere' }),
+        ]);
+        expect(MemberQueries.createMember).not.toHaveBeenCalled();
+      });
+    });
+
     it('should throw when user is already a member', async () => {
       (MemberValidator.validateOrganization as jest.Mock).mockResolvedValue(
         undefined,
@@ -346,6 +412,52 @@ describe('PeopleService', () => {
         'org_123',
         updateData,
       );
+    });
+
+    describe('name change', () => {
+      const existingMember = {
+        id: 'mem_1',
+        userId: 'usr_target',
+        role: 'employee',
+        isActive: true,
+        deactivated: false,
+      };
+
+      beforeEach(() => {
+        (MemberValidator.validateOrganization as jest.Mock).mockResolvedValue(
+          undefined,
+        );
+        (MemberValidator.validateMemberExists as jest.Mock).mockResolvedValue(
+          existingMember,
+        );
+      });
+
+      // User.name is global; one tenant must not rewrite a shared account's name.
+      it('checks the name change and writes nothing when it is refused', async () => {
+        (authorizeMemberNameChange as jest.Mock).mockRejectedValueOnce(
+          new ForbiddenException('shared'),
+        );
+
+        await expect(
+          service.updateById('mem_1', 'org_123', { name: 'Pwned' }, {
+            userId: 'usr_caller',
+          }),
+        ).rejects.toThrow(ForbiddenException);
+        expect(authorizeMemberNameChange).toHaveBeenCalledWith({
+          organizationId: 'org_123',
+          targetMember: existingMember,
+          actor: { userId: 'usr_caller' },
+        });
+        expect(MemberQueries.updateMember).not.toHaveBeenCalled();
+      });
+
+      it('does not check when the name is not being changed', async () => {
+        (MemberQueries.updateMember as jest.Mock).mockResolvedValue({ id: 'mem_1', user: { name: 'Alice' } });
+        await service.updateById('mem_1', 'org_123', { onboardDate: '2026-01-01' }, {
+          userId: 'usr_caller',
+        });
+        expect(authorizeMemberNameChange).not.toHaveBeenCalled();
+      });
     });
 
     describe('login email change', () => {
@@ -911,7 +1023,10 @@ describe('PeopleService', () => {
 
       await service.deleteById('mem_1', 'org_123', 'usr_actor');
 
-      expect(fleetService.removeHostsByLabel).toHaveBeenCalledWith(42);
+      expect(fleetService.removeHostsByLabel).toHaveBeenCalledWith({
+        fleetDmLabelId: 42,
+        ownerId: 'mem_1',
+      });
     });
 
     describe('when skipOffboarding is true', () => {
@@ -1259,7 +1374,10 @@ describe('PeopleService', () => {
       const result = await service.unlinkDevice('mem_1', 'org_123');
 
       expect(result.fleetDmLabelId).toBeNull();
-      expect(fleetService.removeHostsByLabel).toHaveBeenCalledWith(42);
+      expect(fleetService.removeHostsByLabel).toHaveBeenCalledWith({
+        fleetDmLabelId: 42,
+        ownerId: 'mem_1',
+      });
       expect(MemberQueries.unlinkDevice).toHaveBeenCalledWith(
         'mem_1',
         'org_123',
@@ -1323,6 +1441,10 @@ describe('PeopleService', () => {
       const result = await service.removeHostById('mem_1', 'org_123', 100);
 
       expect(result).toEqual({ success: true });
+      expect(fleetService.getHostsByLabel).toHaveBeenCalledWith({
+        labelId: 42,
+        ownerId: 'mem_1',
+      });
       expect(fleetService.removeHostById).toHaveBeenCalledWith(100);
     });
 

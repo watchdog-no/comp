@@ -11,6 +11,7 @@ vi.mock('next/navigation', () => ({
   useRouter: () => ({
     refresh: mockRefresh,
   }),
+  useParams: () => ({ orgId: 'org_page' }),
 }));
 
 vi.mock('sonner', () => ({
@@ -21,20 +22,28 @@ vi.mock('sonner', () => ({
 }));
 
 vi.mock('@/components/policies/PolicyAcknowledgmentInvalidationDialog', () => ({
-  getPolicyAcknowledgmentTotal: (policies: Array<{ signedBy?: string[] }>) =>
-    policies.reduce((total, policy) => total + (policy.signedBy?.length ?? 0), 0),
-  PolicyAcknowledgmentInvalidationDialog: () => null,
+  PolicyAcknowledgmentInvalidationDialog: ({
+    acknowledgmentCount,
+    open,
+  }: {
+    acknowledgmentCount: number;
+    open: boolean;
+  }) => (open ? <div data-testid="acknowledgment-dialog">{acknowledgmentCount}</div> : null),
 }));
 
-function PublishAllButton() {
-  const { handlePublishAllClick, isPublishing } = usePublishAllPoliciesAction({
-    unpublishedPolicies: [{ signedBy: [] }],
-  });
+function PublishAllButton({ signedByCount = 0 }: { signedByCount?: number }) {
+  const { handlePublishAllClick, isPublishing, publishAllPoliciesDialog } =
+    usePublishAllPoliciesAction({
+      unpublishedPolicies: [{ id: 'pol_1', signedByCount }],
+    });
 
   return (
-    <button disabled={isPublishing} onClick={handlePublishAllClick}>
-      Publish All Policies
-    </button>
+    <>
+      <button disabled={isPublishing} onClick={handlePublishAllClick}>
+        Publish All Policies
+      </button>
+      {publishAllPoliciesDialog}
+    </>
   );
 }
 
@@ -64,5 +73,33 @@ describe('usePublishAllPoliciesAction', () => {
 
     await waitFor(() => expect(mockRefresh).toHaveBeenCalledOnce());
     await waitFor(() => expect(publishButton).not.toBeDisabled());
+  });
+
+  it('warns before publishing a previously acknowledged draft from the narrowed summary', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async () => new Response(null, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<PublishAllButton signedByCount={3} />);
+    await user.click(screen.getByRole('button', { name: /publish all policies/i }));
+
+    expect(screen.getByTestId('acknowledgment-dialog')).toHaveTextContent('3');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('publishes in the organization of the page URL', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async () => new Response(null, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<PublishAllButton />);
+    await user.click(screen.getByRole('button', { name: /publish all policies/i }));
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/policies/publish-all',
+      expect.objectContaining({
+        headers: expect.objectContaining({ 'x-url-organization-id': 'org_page' }),
+      }),
+    );
   });
 });

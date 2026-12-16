@@ -18,6 +18,7 @@ jest.mock('@db', () => ({
     },
     user: {
       findFirst: jest.fn(),
+      findMany: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
     },
@@ -113,8 +114,11 @@ jest.mock('@trycompai/email', () => ({
   InvitePortalEmail: (...args: unknown[]) => mockInvitePortalEmail(...args),
 }));
 
+jest.mock('./utils/cancel-removed-member-invitations');
+
 import { db } from '@db';
 import { triggerEmail } from '../email/trigger-email';
+import { supersedePendingInvitations } from './utils/cancel-removed-member-invitations';
 
 const mockDb = db as jest.Mocked<typeof db>;
 const mockTriggerEmail = triggerEmail as jest.Mock;
@@ -134,6 +138,7 @@ describe('PeopleInviteService', () => {
 
     service = module.get<PeopleInviteService>(PeopleInviteService);
     jest.clearAllMocks();
+    (mockDb.user.findMany as jest.Mock).mockResolvedValue([]);
   });
 
   it('should be defined', () => {
@@ -322,6 +327,48 @@ describe('PeopleInviteService', () => {
             organizationId: 'org_123',
           }),
         }),
+      );
+    });
+
+    it('invites an employee who is active in another organization instead of adding them', async () => {
+      (mockDb.organization.findUnique as jest.Mock).mockResolvedValue({
+        name: 'Test Org',
+      });
+      (mockDb.user.findFirst as jest.Mock).mockResolvedValue({
+        id: 'user_elsewhere',
+        email: 'emp@example.com',
+        emailVerified: true,
+      });
+      (mockDb.user.findMany as jest.Mock).mockResolvedValue([
+        { id: 'user_elsewhere', email: 'emp@example.com' },
+      ]);
+      (mockDb.member.findFirst as jest.Mock).mockImplementation(
+        async ({ where }: { where: { organizationId?: unknown } }) =>
+          typeof where.organizationId === 'object'
+            ? { id: 'member_other_org' }
+            : null,
+      );
+      (mockDb.invitation.create as jest.Mock).mockResolvedValue({ id: 'inv_1' });
+
+      const results = await service.inviteMembers({
+        ...baseParams,
+        invites: [{ email: 'emp@example.com', roles: ['employee'] }],
+      });
+
+      expect(results[0].success).toBe(true);
+      expect(mockDb.member.create).not.toHaveBeenCalled();
+      expect(mockDb.member.update).not.toHaveBeenCalled();
+      expect(mockDb.invitation.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            email: 'emp@example.com',
+            organizationId: 'org_123',
+            role: 'employee',
+          }),
+        }),
+      );
+      expect(mockTriggerEmail).toHaveBeenCalledWith(
+        expect.objectContaining({ to: 'emp@example.com' }),
       );
     });
 
@@ -535,6 +582,62 @@ describe('PeopleInviteService', () => {
       expect(mockDb.invitation.create).not.toHaveBeenCalled();
     });
 
+    describe('invite to the caller own address', () => {
+      const mockSelf = (role: string) => {
+        (mockDb.user.findFirst as jest.Mock).mockResolvedValue({
+          id: 'user_caller',
+          email: 'caller@example.com',
+          emailVerified: true,
+        });
+        (mockDb.member.findFirst as jest.Mock).mockResolvedValue({
+          id: 'member_caller',
+          role,
+          deactivated: false,
+          isActive: true,
+        });
+      };
+
+      it('refuses a role that the caller does not hold', async () => {
+        mockSelf('admin');
+
+        const results = await service.inviteMembers({
+          ...baseParams,
+          callerRole: 'admin',
+          invites: [{ email: 'Caller@example.com', roles: ['owner'] }],
+        });
+
+        expect(results[0].success).toBe(false);
+        expect(results[0].error).toContain('You cannot change your own role');
+        expect(mockDb.member.update).not.toHaveBeenCalled();
+        expect(mockDb.invitation.create).not.toHaveBeenCalled();
+      });
+
+      it('refuses a comma-joined role element that holds a new role', async () => {
+        mockSelf('employee');
+
+        const results = await service.inviteMembers({
+          ...baseParams,
+          invites: [{ email: 'caller@example.com', roles: ['employee, owner'] }],
+        });
+
+        expect(results[0].success).toBe(false);
+        expect(mockDb.member.update).not.toHaveBeenCalled();
+      });
+
+      it('accepts roles that the caller already holds and changes nothing', async () => {
+        mockSelf('admin,employee');
+
+        const results = await service.inviteMembers({
+          ...baseParams,
+          invites: [{ email: 'caller@example.com', roles: ['admin'] }],
+        });
+
+        expect(results[0].success).toBe(true);
+        expect(mockDb.member.update).not.toHaveBeenCalled();
+        expect(mockDb.invitation.create).not.toHaveBeenCalled();
+      });
+    });
+
     it('unions roles for an active member re-added via the employee path', async () => {
       (mockDb.organization.findUnique as jest.Mock).mockResolvedValue({
         name: 'Test Org',
@@ -686,6 +789,95 @@ describe('PeopleInviteService', () => {
             status: 'pending',
           }),
         }),
+      );
+    });
+
+    // Re-inviting the same address leaves only the newest link redeemable.
+    it.each([
+      ['employee', 'a%b@x.com', 'a\\%b@x.com'],
+      ['employee', '_@x.com', '\\_@x.com'],
+      ['admin', 'a_b@x.com', 'a\\_b@x.com'],
+    ])(
+      'looks up an existing %s user for %s with LIKE wildcards escaped',
+      async (role, email, escaped) => {
+        (mockDb.user.findFirst as jest.Mock).mockResolvedValue(null);
+        (mockDb.organization.findUnique as jest.Mock).mockResolvedValue({
+          name: 'Test Org',
+        });
+        (mockDb.user.create as jest.Mock).mockResolvedValue({
+          id: 'user_new',
+          email,
+        });
+        (mockDb.member.findFirst as jest.Mock).mockResolvedValue(null);
+        (mockDb.member.create as jest.Mock).mockResolvedValue({ id: 'mem' });
+        (mockDb.invitation.create as jest.Mock).mockResolvedValue({
+          id: 'inv_new',
+        });
+
+        await service.inviteMembers({
+          ...baseParams,
+          invites: [{ email, roles: [role] }],
+        });
+
+        const userLookups = (mockDb.user.findFirst as jest.Mock).mock.calls
+          .map(([args]) => args?.where?.email)
+          .filter(Boolean);
+        expect(userLookups.length).toBeGreaterThan(0);
+        for (const filter of userLookups) {
+          expect(filter).toEqual({ equals: escaped, mode: 'insensitive' });
+        }
+      },
+    );
+
+    it('keeps exact-address lookups unchanged for a plain address', async () => {
+      (mockDb.user.findFirst as jest.Mock).mockResolvedValue(null);
+      (mockDb.organization.findUnique as jest.Mock).mockResolvedValue({
+        name: 'Test Org',
+      });
+      (mockDb.invitation.create as jest.Mock).mockResolvedValue({
+        id: 'inv_new',
+      });
+
+      await service.inviteMembers({
+        ...baseParams,
+        invites: [{ email: 'admin@example.com', roles: ['admin'] }],
+      });
+
+      expect(mockDb.user.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            email: { equals: 'admin@example.com', mode: 'insensitive' },
+          }),
+        }),
+      );
+    });
+
+    it('supersedes earlier pending invitations for the same address after creating the new one', async () => {
+      (mockDb.user.findFirst as jest.Mock).mockResolvedValue(null);
+      (mockDb.organization.findUnique as jest.Mock).mockResolvedValue({
+        name: 'Test Org',
+      });
+      const createdAt = new Date('2026-02-01T00:00:00Z');
+      (mockDb.invitation.create as jest.Mock).mockResolvedValue({
+        id: 'inv_new',
+        createdAt,
+      });
+
+      await service.inviteMembers({
+        ...baseParams,
+        invites: [{ email: 'admin@example.com', roles: ['admin'] }],
+      });
+
+      expect(supersedePendingInvitations).toHaveBeenCalledWith({
+        organizationId: baseParams.organizationId,
+        email: 'admin@example.com',
+        keepInvitationId: 'inv_new',
+        keepCreatedAt: createdAt,
+      });
+      expect(
+        (supersedePendingInvitations as jest.Mock).mock.invocationCallOrder[0],
+      ).toBeGreaterThan(
+        (mockDb.invitation.create as jest.Mock).mock.invocationCallOrder[0],
       );
     });
 

@@ -139,6 +139,11 @@ jobs:
           AUTO_UPDATE_URL: ${{ needs.detect-version.outputs.auto_update_url }}
         run: bun run package:mac
 
+      - name: Verify Electron fuses
+        run: |
+          node scripts/electron-fuses.js verify "release/mac/Comp AI Device Agent.app"
+          node scripts/electron-fuses.js verify "release/mac-arm64/Comp AI Device Agent.app"
+
       - name: Upload macOS artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -195,11 +200,30 @@ jobs:
           AUTO_UPDATE_URL: ${{ needs.detect-version.outputs.auto_update_url }}
         run: bun run package:win
 
+      - name: Verify Electron fuses
+        shell: bash
+        run: node scripts/electron-fuses.js verify "release/win-unpacked/Comp AI Device Agent.exe"
+
       - name: Setup Java for CodeSignTool
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
           distribution: 'corretto'
           java-version: '11'
+
+      # Runs without signing secrets so a mismatched archive stops the job first.
+      - name: Download and verify SSL.com CodeSignTool
+        shell: powershell
+        working-directory: packages/device-agent/release
+        env:
+          # SHA-256 of CodeSignTool-v1.3.0-windows.zip. Change only with a reviewed upgrade.
+          CODESIGNTOOL_SHA256: e22094505decbe622afe5b0c27abc618ed2ba179bd94f3450490352399d5ef2a
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/SSLcom/CodeSignTool/releases/download/v1.3.0/CodeSignTool-v1.3.0-windows.zip" -OutFile "codesigntool.zip"
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path "codesigntool.zip").Hash
+          if ($actualSha256 -ne $env:CODESIGNTOOL_SHA256) {
+            throw "CodeSignTool archive SHA-256 $actualSha256 does not match the pinned digest"
+          }
+          Expand-Archive -Path "codesigntool.zip" -DestinationPath "codesigntool"
 
       - name: Sign Windows EXE with SSL.com CodeSignTool
         shell: powershell
@@ -213,9 +237,6 @@ jobs:
           if (-not $env:ESIGNER_USERNAME -or -not $env:ESIGNER_PASSWORD -or -not $env:ESIGNER_CREDENTIAL_ID -or -not $env:ESIGNER_TOTP_SECRET) {
             throw "One or more ESIGNER secrets are not configured. Cannot sign."
           }
-
-          Invoke-WebRequest -Uri "https://github.com/SSLcom/CodeSignTool/releases/download/v1.3.0/CodeSignTool-v1.3.0-windows.zip" -OutFile "codesigntool.zip"
-          Expand-Archive -Path "codesigntool.zip" -DestinationPath "codesigntool"
 
           $jar = Get-ChildItem -Path "codesigntool" -Recurse -Filter "code_sign_tool-*.jar" | Select-Object -First 1
           if (-not $jar) { throw "CodeSignTool jar not found" }
@@ -342,6 +363,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           AUTO_UPDATE_URL: ${{ needs.detect-version.outputs.auto_update_url }}
         run: bun run package:linux
+
+      - name: Verify Electron fuses
+        run: node scripts/electron-fuses.js verify release/linux-unpacked/comp-ai-device-agent
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

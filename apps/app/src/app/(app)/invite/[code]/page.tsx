@@ -51,16 +51,24 @@ export default async function InvitePage({ params }: InvitePageProps) {
     );
   }
 
-  if (invitation.status !== 'pending') {
-    // Check if the current user is a member of this organization
-    // If so, this means they just accepted the invite and we should redirect them
-    const membership = await db.member.findFirst({
-      where: {
-        userId: session.user.id,
-        organizationId: invitation.organizationId,
-        deactivated: false,
-      },
-    });
+  // The accept action refuses a pending invitation past its expiry, so the
+  // page shows it as expired instead of an Accept button that fails.
+  const isAcceptable = invitation.status === 'pending' && invitation.expiresAt > new Date();
+
+  if (!isAcceptable) {
+    // Only an accepted invitation whose visitor is now an active member goes
+    // straight into the org; removed or Inactive members get the refusal.
+    const membership =
+      invitation.status === 'accepted'
+        ? await db.member.findFirst({
+            where: {
+              userId: session.user.id,
+              organizationId: invitation.organizationId,
+              deactivated: false,
+              isActive: true,
+            },
+          })
+        : null;
 
     if (membership) {
       // User is a member - redirect to the organization
@@ -72,11 +80,19 @@ export default async function InvitePage({ params }: InvitePageProps) {
       <OnboardingLayout variant="setup" currentOrganization={null}>
         <div className="flex min-h-[calc(100dvh-80px)] w-full items-center justify-center p-4">
           <InviteStatusCard
-            title={invitation.status === 'accepted' ? 'Invite already accepted' : 'Invite expired'}
+            title={
+              invitation.status === 'accepted'
+                ? 'Invite already accepted'
+                : invitation.status === 'rejected'
+                  ? 'Invite declined'
+                  : 'Invite expired'
+            }
             description={
               invitation.status === 'accepted'
                 ? 'This invitation has already been accepted. If you believe this is a mistake, contact your organization admin.'
-                : 'This invitation has expired. Please ask your organization admin to send a new invite.'
+                : invitation.status === 'rejected'
+                  ? 'You declined this invitation. To join, ask your organization admin to send a new invite.'
+                  : 'This invitation has expired. Please ask your organization admin to send a new invite.'
             }
             primaryHref="/"
             primaryLabel="Go home"

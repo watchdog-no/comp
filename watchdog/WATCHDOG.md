@@ -96,7 +96,7 @@ Each is one commit of its own. The two auth changes are inert unless their varia
 | Ship the SoA seed config in the API image (Statement of Applicability setup 500s without it)                                          | `apps/api/Dockerfile.multistage`                                                  | –                            | not opened yet                                                |
 | Current AI models, no `temperature` (Sonnet 5.5, Opus 5.5, Gemini 3.8 flash, gpt-6.1-sol, gpt-6-luna; Groq calls moved to gpt-6-luna) | 27 files under `apps/app/src` and `apps/api/src`                                  | –                            | not for upstream; re-apply after syncs that touch these lines |
 | October 2026 security releases (below)                                                                                                | `package.json` files, `bun.lock`, `.github/`, the API Dockerfile, one test        | –                            | Node pin is upstream #3599; keep the higher versions on syncs |
-| Hash stored magic-link tokens (better-auth GHSA-965c-763c-88jm)                                                                       | `apps/api/src/auth/auth.server.ts`                                                | –                            | drop once on better-auth ≥ 1.7.7                              |
+| Hash stored magic-link tokens (defense in depth)                                                                                      | `apps/api/src/auth/auth.server.ts`                                                | –                            | retained with upstream 1.7.7                                  |
 | November 2026 MCP server advisories (below)                                                                                           | `apps/mcp-server/package.json`, `apps/mcp-server/package-lock.json`               | –                            | keep the higher versions on syncs                             |
 
 The October 2026 security releases (Node, Bun and undici CVEs, Next.js remote code execution
@@ -109,19 +109,16 @@ When a sync conflicts in `bun.lock` or these versions, keep the higher version a
 `bun audit --prod` before merging.
 
 The same change moved every direct dependency in every workspace to the newest release of its
-current major (0.x: same minor), with three holds:
+current major (0.x: same minor), with these compatibility constraints:
 
-- `better-auth` stays on `~1.6.33`: 1.7 no longer exports the `mcp` plugin from
-  `better-auth/plugins`, which `apps/api/src/auth/auth.server.ts` uses for MCP OAuth. Its
-  replacement, `@better-auth/mcp`, needs the `jwt()` plugin, new OAuth tables and new endpoints.
-  The magic-link takeover advisory GHSA-965c-763c-88jm is fixed only in 1.7.7, so until then
-  magic-link tokens are stored hashed (`storeToken: 'hashed'`), the advisory's own mitigation.
+- `better-auth` and its MCP/OAuth plugins now use upstream 1.7.7. Additive OAuth
+  tables and Microsoft account aliases preserve existing clients and linked users;
+  outstanding hashed 1.6 magic links are adopted at verification. Keep token hashing
+  as defense in depth and preserve Watchdog's sign-up and cookie-domain settings.
 - `@browserbasehq/sdk` stays on 2.6.0: later 2.x versions drop `browserSettings.fingerprint`, which
   the API and app session code pass.
-- `@tiptap/*` stays on 3.22.5 in lockstep: in later versions (3.30.5 and 3.32.0 checked) the
-  suggestion `items` callback receives an `AbortSignal` that
-  `packages/ui/src/components/editor/extensions/mention.tsx` does not forward. Moving to 3.30.5 or
-  later (ReDoS and `__proto__` attribute fixes) needs that one-line change.
+- `@tiptap/*` now uses upstream 3.30.5 in lockstep. Upstream forwards the suggestion
+  callback's `AbortSignal`, removing the previous compatibility hold.
 
 The November 2026 MCP server advisories moved `apps/mcp-server` (its own npm lockfile, outside the
 Bun workspace) to `@modelcontextprotocol/sdk` 1.32.2, which brings `@hono/node-server` 2.x through
@@ -226,3 +223,12 @@ extraction, mitigation comments, link ranking, and policy refinement before remo
 the old gateway secrets from runtime environments and Secret Manager. Existing
 Trigger workers keep their previous code until a new task deployment is promoted.
 Missing Google credentials can cause onboarding failures or similarity-only ranking.
+
+### December 2026 upstream migrations
+
+The sync adds OAuth tables, platform audit logs, organization feature flags, vendor
+research fields, and trust-domain ownership tracking. It removes invalid cross-company
+policy links and organization logos and bounds old audit payloads. Published policy PDFs
+are backfilled onto their current version. External trust-portal questionnaires now require
+explicit opt-in: the migration turns the previous default off for every organization.
+An administrator can re-enable them in portal settings when needed.

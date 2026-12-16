@@ -1,11 +1,8 @@
 'use client';
 
-import {
-  getPolicyAcknowledgmentTotal,
-  PolicyAcknowledgmentInvalidationDialog,
-} from '@/components/policies/PolicyAcknowledgmentInvalidationDialog';
-import type { Policy } from '@db';
-import { useRouter } from 'next/navigation';
+import { PolicyAcknowledgmentInvalidationDialog } from '@/components/policies/PolicyAcknowledgmentInvalidationDialog';
+import { URL_ORGANIZATION_HEADER } from '@/lib/url-organization';
+import { useParams, useRouter } from 'next/navigation';
 import { useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 
@@ -22,7 +19,15 @@ export interface PendingOffboardingResponse {
   members: PendingOffboardingMember[];
 }
 
-type PublishablePolicy = Pick<Policy, 'signedBy'>;
+/** Overview policy summary: the API sends an acknowledgment count, never member ids. */
+export interface PublishablePolicy {
+  id: string;
+  signedByCount?: number;
+}
+
+export function getAcknowledgmentCountTotal(policies: readonly PublishablePolicy[]) {
+  return policies.reduce((total, policy) => total + (policy.signedByCount ?? 0), 0);
+}
 
 export function formatQuickActionStatus(status: string) {
   return status.replace('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
@@ -56,11 +61,12 @@ export function usePublishAllPoliciesAction({
   unpublishedPolicies: PublishablePolicy[];
 }) {
   const router = useRouter();
+  const { orgId } = useParams<{ orgId: string }>();
   const [isConfirmDialogOpen, setIsConfirmDialogOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const isPublishingRef = useRef(false);
   const bulkAcknowledgmentInvalidations = useMemo(
-    () => getPolicyAcknowledgmentTotal(unpublishedPolicies),
+    () => getAcknowledgmentCountTotal(unpublishedPolicies),
     [unpublishedPolicies],
   );
 
@@ -74,7 +80,12 @@ export function usePublishAllPoliciesAction({
     try {
       const response = await fetch('/api/policies/publish-all', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          // Publish in the organization this page shows, not the session's
+          // active one (another tab can switch it). The API checks membership.
+          ...(orgId ? { [URL_ORGANIZATION_HEADER]: orgId } : {}),
+        },
         credentials: 'include',
       });
 

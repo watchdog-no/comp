@@ -25,6 +25,7 @@ import {
 } from '@nestjs/swagger';
 import { TaskFrequency, TaskStatus } from '@db';
 import { AttachmentsService } from '../attachments/attachments.service';
+import { callerHasPermission } from '../attachments/caller-permission';
 import { UploadAttachmentDto } from '../attachments/upload-attachment.dto';
 import { AuthContext, OrganizationId } from '../auth/auth-context.decorator';
 import { HybridAuthGuard } from '../auth/hybrid-auth.guard';
@@ -37,10 +38,12 @@ import {
 } from '../utils/assignment-filter';
 import {
   AttachmentResponseDto,
+  TaskAttachmentListItemDto,
   TaskResponseDto,
 } from './dto/task-responses.dto';
 import { TasksService } from './tasks.service';
 import { DEPARTMENT_MAX_LENGTH } from '../policies/dto/create-policy.dto';
+import { AuditBodyKeys } from '../audit/skip-audit-log.decorator';
 
 /**
  * Normalises a free-form department value from a request body: trims whitespace,
@@ -244,6 +247,16 @@ export class TasksController {
     status: 400,
     description: 'Invalid request body',
   })
+  @AuditBodyKeys(
+    'title',
+    'description',
+    'assigneeId',
+    'frequency',
+    'department',
+    'controlIds',
+    'taskTemplateId',
+    'vendorId',
+  )
   async createTask(
     @OrganizationId() organizationId: string,
     @Body()
@@ -409,6 +422,7 @@ export class TasksController {
     status: 400,
     description: 'Invalid request body',
   })
+  @AuditBodyKeys('taskIds', 'assigneeId')
   async updateTasksAssignee(
     @OrganizationId() organizationId: string,
     @AuthContext() authContext: AuthContextType,
@@ -506,6 +520,7 @@ export class TasksController {
   })
   @ApiResponse({ status: 200, description: 'Tasks submitted for review' })
   @ApiResponse({ status: 400, description: 'Invalid request' })
+  @AuditBodyKeys('taskIds', 'approverId')
   async bulkSubmitForReview(
     @OrganizationId() organizationId: string,
     @AuthContext() authContext: AuthContextType,
@@ -879,6 +894,18 @@ export class TasksController {
     status: 404,
     description: 'Task not found',
   })
+  @AuditBodyKeys(
+    'title',
+    'description',
+    'status',
+    'assigneeId',
+    'approverId',
+    'frequency',
+    'integrationScheduleFrequency',
+    'department',
+    'reviewDate',
+    'notRelevantJustification',
+  )
   async updateTask(
     @OrganizationId() organizationId: string,
     @AuthContext() authContext: AuthContextType,
@@ -1028,6 +1055,7 @@ export class TasksController {
   })
   @ApiResponse({ status: 200, description: 'Task submitted for review' })
   @ApiResponse({ status: 400, description: 'Invalid request' })
+  @AuditBodyKeys('approverId')
   async submitForReview(
     @OrganizationId() organizationId: string,
     @AuthContext() authContext: AuthContextType,
@@ -1123,7 +1151,8 @@ export class TasksController {
   @RequirePermission('task', 'read')
   @ApiOperation({
     summary: 'Get task attachments',
-    description: 'Retrieve all attachments for a specific task',
+    description:
+      'List the attachments of a task. downloadUrl is included only for callers with evidence:read; others get metadata only.',
   })
   @ApiParam({
     name: 'taskId',
@@ -1132,26 +1161,10 @@ export class TasksController {
   })
   @ApiResponse({
     status: 200,
-    description: 'Attachments retrieved successfully',
-    content: {
-      'application/json': {
-        schema: {
-          type: 'array',
-          items: { $ref: '#/components/schemas/AttachmentResponseDto' },
-        },
-        example: [
-          {
-            id: 'att_abc123def456',
-            name: 'evidence.pdf',
-            type: 'application/pdf',
-            size: 123456,
-            downloadUrl:
-              'https://bucket.s3.amazonaws.com/path/to/file.pdf?signature=...',
-            createdAt: '2024-01-15T10:30:00Z',
-          },
-        ],
-      },
-    },
+    description:
+      'Attachments retrieved successfully. downloadUrl and size are present only for callers with evidence:read.',
+    type: TaskAttachmentListItemDto,
+    isArray: true,
   })
   @ApiResponse({
     status: 401,
@@ -1183,11 +1196,25 @@ export class TasksController {
     },
   })
   async getTaskAttachments(
-    @OrganizationId() organizationId: string,
+    @AuthContext() authContext: AuthContextType,
     @Param('taskId') taskId: string,
-  ): Promise<AttachmentResponseDto[]> {
+  ): Promise<TaskAttachmentListItemDto[]> {
+    const { organizationId } = authContext;
     // Verify task access
     await this.tasksService.verifyTaskAccess(organizationId, taskId);
+
+    const canReadEvidence = await callerHasPermission({
+      authContext,
+      resource: 'evidence',
+      action: 'read',
+    });
+    if (!canReadEvidence) {
+      return this.attachmentsService.getAttachmentMetadata(
+        organizationId,
+        taskId,
+        AttachmentEntityType.task,
+      );
+    }
 
     return await this.attachmentsService.getAttachments(
       organizationId,
@@ -1393,6 +1420,7 @@ export class TasksController {
     return await this.attachmentsService.getAttachmentDownloadUrl(
       organizationId,
       attachmentId,
+      { entityType: 'task', entityId: taskId },
     );
   }
 
@@ -1479,14 +1507,17 @@ export class TasksController {
     await this.tasksService.verifyTaskAccess(organizationId, taskId);
 
     // Fetch attachment details before deleting for audit trail
+    const taskScope = { entityType: 'task' as const, entityId: taskId };
     const attachment = await this.attachmentsService.getAttachmentById(
       organizationId,
       attachmentId,
+      taskScope,
     );
 
     await this.attachmentsService.deleteAttachment(
       organizationId,
       attachmentId,
+      taskScope,
     );
 
     return {

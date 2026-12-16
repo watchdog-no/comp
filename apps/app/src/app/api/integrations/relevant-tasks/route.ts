@@ -1,7 +1,7 @@
-import { auth } from '@/utils/auth';
+import { limitAiRequest } from '@/lib/ai-rate-limit';
+import { authorizeAiRequest } from '@/lib/ai-route-access';
 import { openai } from '@ai-sdk/openai';
 import { generateObject, NoObjectGeneratedError } from 'ai';
-import { headers } from 'next/headers';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 
@@ -17,46 +17,44 @@ const RelevantTasksSchema = z.object({
 });
 
 const RequestSchema = z.object({
-  integrationName: z.string(),
-  integrationDescription: z.string(),
-  taskTemplates: z.array(
-    z.object({
-      id: z.string(),
-      name: z.string(),
-      description: z.string(),
-    }),
-  ),
-  examplePrompts: z.array(z.string()).optional(),
+  integrationName: z.string().max(200),
+  integrationDescription: z.string().max(5_000),
+  taskTemplates: z
+    .array(
+      z.object({
+        id: z.string().max(200),
+        name: z.string().max(500),
+        // The prompt uses only the first 100 characters, so long stored descriptions are cut, not refused.
+        description: z.string().transform((description) => description.slice(0, 200)),
+      }),
+    )
+    .max(1_000),
+  examplePrompts: z.array(z.string().max(2_000)).max(50).optional(),
 });
 
 export async function POST(request: Request) {
-  const session = await auth.api.getSession({
-    headers: await headers(),
-  });
-
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  const access = await authorizeAiRequest({ resource: 'integration', action: 'read' });
+  if (!access.ok) {
+    const error = access.status === 401 ? 'Unauthorized' : 'Forbidden';
+    return NextResponse.json({ error }, { status: access.status });
   }
 
-  const body = await request.json();
+  const body = await request.json().catch(() => null);
   const parsed = RequestSchema.safeParse(body);
 
   if (!parsed.success) {
-    return NextResponse.json(
-      { error: 'Invalid request body' },
-      { status: 400 },
-    );
+    return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
   }
 
-  const {
-    integrationName,
-    integrationDescription,
-    taskTemplates,
-    examplePrompts,
-  } = parsed.data;
+  const { integrationName, integrationDescription, taskTemplates, examplePrompts } = parsed.data;
 
   if (!taskTemplates || taskTemplates.length === 0) {
     return NextResponse.json({ tasks: [] });
+  }
+
+  const { success } = await limitAiRequest({ route: 'relevant-tasks', userId: access.userId });
+  if (!success) {
+    return NextResponse.json({ error: 'Too many requests' }, { status: 429 });
   }
 
   const validTaskIds = new Set(taskTemplates.map((t) => t.id));
@@ -86,7 +84,9 @@ Return JSON with an array of tasks. Each task must have: taskTemplateId (from th
     examplePrompts && examplePrompts.length > 0
       ? `\n\nExample prompts showing the style for ${integrationName}:\n${examplePrompts
           .map((prompt) => `- ${prompt}`)
-          .join('\n')}\n\nUse these as inspiration - generate similar prompts that mention ${integrationName} specifically.`
+          .join(
+            '\n',
+          )}\n\nUse these as inspiration - generate similar prompts that mention ${integrationName} specifically.`
       : '';
 
   const userPrompt = `Integration: ${integrationName}
@@ -115,9 +115,7 @@ Format: {"relevantTasks": [{"taskTemplateId": "...", "taskName": "...", "reason"
       }
     }
 
-    const validTasks = tasks.filter((task) =>
-      validTaskIds.has(task.taskTemplateId),
-    );
+    const validTasks = tasks.filter((task) => validTaskIds.has(task.taskTemplateId));
 
     return NextResponse.json({ tasks: validTasks });
   } catch (error) {

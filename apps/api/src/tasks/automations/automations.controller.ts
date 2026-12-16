@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   Param,
   Patch,
@@ -17,12 +18,22 @@ import {
   ApiSecurity,
   ApiTags,
 } from '@nestjs/swagger';
-import { OrganizationId } from '../../auth/auth-context.decorator';
+import {
+  AuthContext,
+  OrganizationId,
+} from '../../auth/auth-context.decorator';
 import { HybridAuthGuard } from '../../auth/hybrid-auth.guard';
 import { PermissionGuard } from '../../auth/permission.guard';
-import { RequirePermission } from '../../auth/require-permission.decorator';
+import {
+  RequirePermission,
+  RequirePermissions,
+} from '../../auth/require-permission.decorator';
+import type { AuthContext as AuthContextType } from '../../auth/types';
 import { TasksService } from '../tasks.service';
 import { AutomationsService } from './automations.service';
+import { canReadSecrets } from './can-read-secrets';
+import { callerHasPermission } from '../../attachments/caller-permission';
+import { redactEvidenceAutomationRun } from './run-evidence';
 import { CreateVersionDto } from './dto/create-version.dto';
 import { UpdateAutomationDto } from './dto/update-automation.dto';
 import { AUTOMATION_OPERATIONS } from './schemas/automation-operations';
@@ -143,9 +154,22 @@ export class AutomationsController {
     @Param('taskId') taskId: string,
     @Param('automationId') automationId: string,
     @Body() updateAutomationDto: UpdateAutomationDto,
+    @AuthContext() authContext: AuthContextType,
   ) {
     // Verify task access first
     await this.tasksService.verifyTaskAccess(organizationId, taskId);
+
+    // Enabling schedules the latest version, and the executor hands that
+    // script `getSecret` over every org secret. Disabling and metadata edits
+    // start nothing, so they stay on task:update.
+    if (
+      updateAutomationDto.isEnabled === true &&
+      !(await canReadSecrets(authContext))
+    ) {
+      throw new ForbiddenException(
+        'Enabling an automation requires secret:read',
+      );
+    }
 
     return this.automationsService.update({
       organizationId,
@@ -194,7 +218,8 @@ export class AutomationsController {
   @RequirePermission('task', 'read')
   @ApiOperation({
     summary: 'Get all runs for a specific automation',
-    description: 'Retrieve all runs for a specific automation',
+    description:
+      'Retrieve all runs for a specific automation. Logs, output and evaluations are evidence: callers without evidence:read get them as null.',
   })
   @ApiParam({ name: 'taskId', description: 'Task ID' })
   @ApiParam({ name: 'automationId', description: 'Automation ID' })
@@ -203,13 +228,20 @@ export class AutomationsController {
     @OrganizationId() organizationId: string,
     @Param('taskId') taskId: string,
     @Param('automationId') automationId: string,
+    @AuthContext() authContext: AuthContextType,
   ) {
     await this.tasksService.verifyTaskAccess(organizationId, taskId);
-    return this.automationsService.findRunsByAutomationId({
+    const runs = await this.automationsService.findRunsByAutomationId({
       organizationId,
       taskId,
       automationId,
     });
+    const canReadEvidence = await callerHasPermission({
+      authContext,
+      resource: 'evidence',
+      action: 'read',
+    });
+    return canReadEvidence ? runs : runs.map(redactEvidenceAutomationRun);
   }
 
   @Get(':automationId/versions')
@@ -270,7 +302,12 @@ export class AutomationsController {
   }
 
   @Post(':automationId/versions')
-  @RequirePermission('task', 'update')
+  // A published version runs on the schedule and can call `getSecret` for any
+  // org secret, so recording one requires secret:read as well.
+  @RequirePermissions([
+    { resource: 'task', actions: ['update'] },
+    { resource: 'secret', actions: ['read'] },
+  ])
   @ApiOperation({
     summary: 'Create a published version record for an automation',
   })
@@ -299,7 +336,7 @@ export class AutomationsController {
   @ApiOperation({
     summary: 'Get all automation runs for a task',
     description:
-      'Retrieve all evidence automation runs across automations for a specific task',
+      'Retrieve all evidence automation runs across automations for a specific task. Logs, output and evaluations are evidence: callers without evidence:read get them as null.',
   })
   @ApiParam({
     name: 'taskId',
@@ -341,12 +378,19 @@ export class AutomationsController {
   async getTaskAutomationRuns(
     @OrganizationId() organizationId: string,
     @Param('taskId') taskId: string,
+    @AuthContext() authContext: AuthContextType,
   ) {
     // Verify task access first
     await this.tasksService.verifyTaskAccess(organizationId, taskId);
-    return await this.tasksService.getTaskAutomationRuns(
+    const runs = await this.tasksService.getTaskAutomationRuns(
       organizationId,
       taskId,
     );
+    const canReadEvidence = await callerHasPermission({
+      authContext,
+      resource: 'evidence',
+      action: 'read',
+    });
+    return canReadEvidence ? runs : runs.map(redactEvidenceAutomationRun);
   }
 }

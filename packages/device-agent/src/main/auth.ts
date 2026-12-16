@@ -1,5 +1,7 @@
 import { createServer, type Server } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { deviceSignInCode, setPendingSignInCode } from './sign-in-code';
+import { parseAuthCallback } from './auth-callback';
 import { dialog, shell } from 'electron';
 import { AGENT_VERSION, API_ROUTES } from '../shared/constants';
 import type {
@@ -10,6 +12,7 @@ import type {
   StoredAuth,
 } from '../shared/types';
 import { log } from './logger';
+import { chooseOrganizationsToReport } from './org-consent';
 import { clearAuth, getApiUrl, getPortalUrl, setAuth } from './store';
 
 /** How long to wait for the user to complete login in the browser */
@@ -23,6 +26,10 @@ export async function performLogin(deviceInfo: DeviceInfo): Promise<StoredAuth |
   const portalUrl = getPortalUrl();
   const apiUrl = getApiUrl();
   const state = randomBytes(16).toString('hex');
+  // PKCE (RFC 7636, S256): only the hash goes through the browser. The
+  // verifier stays here, so a code taken from the redirect cannot be redeemed.
+  const codeVerifier = randomBytes(32).toString('base64url');
+  const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
 
   let server: Server | null = null;
 
@@ -32,13 +39,16 @@ export async function performLogin(deviceInfo: DeviceInfo): Promise<StoredAuth |
     server = serverInstance;
 
     // Open the portal auth page in the system browser
-    const authUrl = `${portalUrl}/auth?device_auth=true&callback_port=${port}&state=${state}`;
+    const authUrl = `${portalUrl}/auth?device_auth=true&callback_port=${port}&state=${state}&code_challenge=${codeChallenge}`;
     log(`Opening system browser for login: ${authUrl}`);
+    // The portal asks the user to compare its code with this one before authorizing.
+    setPendingSignInCode(deviceSignInCode({ state, callbackPort: port }));
     await shell.openExternal(authUrl);
 
     // Wait for the auth code from the browser redirect
     log('Waiting for auth callback from browser...');
     const code = await codePromise;
+    setPendingSignInCode(null);
 
     if (!code) {
       log('Login timed out or was cancelled', 'WARN');
@@ -51,7 +61,7 @@ export async function performLogin(deviceInfo: DeviceInfo): Promise<StoredAuth |
     const exchangeResponse = await fetch(`${apiUrl}${API_ROUTES.EXCHANGE_CODE}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code }),
+      body: JSON.stringify({ code, code_verifier: codeVerifier }),
     });
 
     if (!exchangeResponse.ok) {
@@ -90,6 +100,7 @@ export async function performLogin(deviceInfo: DeviceInfo): Promise<StoredAuth |
     });
     return null;
   } finally {
+    setPendingSignInCode(null);
     if (server) {
       server.close();
       log('Callback server shut down');
@@ -119,21 +130,20 @@ function startCallbackServer(
         return;
       }
 
-      const code = url.searchParams.get('code');
-      const state = url.searchParams.get('state');
+      const result = parseAuthCallback({ url, expectedState });
 
-      // Validate state to prevent CSRF
-      if (state !== expectedState) {
-        log(`State mismatch: expected=${expectedState}, got=${state}`, 'ERROR');
+      if (result.kind === 'invalid') {
+        log(`Rejected auth callback: ${result.message}`, 'ERROR');
         res.writeHead(400, { 'Content-Type': 'text/html' });
-        res.end(errorPage('Invalid request. Please try signing in again.'));
-        resolveCode(null);
+        res.end(errorPage(result.message));
+        if (result.endsFlow) resolveCode(null);
         return;
       }
 
-      if (!code) {
-        res.writeHead(400, { 'Content-Type': 'text/html' });
-        res.end(errorPage('Missing authorization code. Please try signing in again.'));
+      if (result.kind === 'cancelled') {
+        log('Sign-in cancelled in the browser');
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(errorPage('Sign-in cancelled. You can close this tab.'));
         resolveCode(null);
         return;
       }
@@ -141,10 +151,12 @@ function startCallbackServer(
       // Success - send a nice page to the browser
       res.writeHead(200, { 'Content-Type': 'text/html' });
       res.end(successPage());
-      resolveCode(code);
+      resolveCode(result.code);
     });
 
-    // Bind to localhost only (127.0.0.1), port 0 for OS-assigned port
+    // Bind to 127.0.0.1 only, port 0 for OS-assigned port. The portal
+    // redirects to this literal address, never to `localhost`, so a listener
+    // on [::1] with the same port never receives the code.
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
       if (!addr || typeof addr === 'string') {
@@ -214,10 +226,24 @@ async function fetchOrgsAndRegister(
     `Found ${orgsData.organizations.length} org(s): ${orgsData.organizations.map((o) => o.organizationName).join(', ')}`,
   );
 
-  // Register the device for EVERY organization
+  const chosen = chooseOrganizationsToReport({ userId, organizations: orgsData.organizations });
+
+  if (chosen.length === 0) {
+    log('User allowed reporting to no organization', 'WARN');
+    dialog.showMessageBoxSync({
+      type: 'info',
+      title: 'No Organization Selected',
+      message: 'This device is not reporting to any organization.',
+      detail: 'Sign in again to choose an organization to report to.',
+      buttons: ['OK'],
+    });
+    return null;
+  }
+
+  // Register the device for every organization the user allowed
   const registrations: OrgRegistration[] = [];
 
-  for (const org of orgsData.organizations) {
+  for (const org of chosen) {
     log(`Registering device for org: ${org.organizationName} (${org.organizationId})`);
 
     try {
@@ -280,7 +306,7 @@ function successPage(): string {
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: #fafafa;">
   <div style="text-align: center; padding: 2rem;">
     <h2 style="color: #111; margin-bottom: 0.5rem;">Sign-in complete!</h2>
-    <p style="color: #666;">You can close this tab and return to the Comp AI agent.</p>
+    <p style="color: #666;">Return to the Comp AI agent to finish. It may ask which organizations this device can report to.</p>
   </div>
 </body>
 </html>`;
